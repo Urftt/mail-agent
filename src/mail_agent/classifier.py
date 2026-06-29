@@ -67,6 +67,13 @@ def classify(email: EmailSummary, model: str = MODEL) -> Classification:
             {"role": "user", "content": email.for_prompt()},
         ],
         format=Classification.model_json_schema(),
-        options={"temperature": 0.0},
+        options={
+            "temperature": 0.0,
+            # Our prompts are ~2KB; the model defaults to a 128K context and
+            # sizes its KV cache to match. Cap it so CPU inference stays fast.
+            # (Don't set num_predict: with structured-output grammar a token
+            # cap makes the model emit nothing — let it finish naturally.)
+            "num_ctx": 4096,
+        },
     )
     return Classification.model_validate_json(response["message"]["content"])
