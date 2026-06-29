@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# mail-agent: local state & secrets
+.DS_Store
+data/
+*.sqlite
+*.sqlite3
+*.db
