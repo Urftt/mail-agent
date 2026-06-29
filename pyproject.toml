@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "imapclient>=3.0",
+    "ollama>=0.6.2",
     "pydantic-settings>=2.5",
 ]
 
