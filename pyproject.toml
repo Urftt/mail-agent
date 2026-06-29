@@ -3,7 +3,7 @@ name = "mail-agent"
 version = "0.1.0"
 description = "Agentic triage agent for Proton Mail (classify, notify, junk, unsubscribe). Triage only — never sends."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "imapclient>=3.0",
     "pydantic-settings>=2.5",
