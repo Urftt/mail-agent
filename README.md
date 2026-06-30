@@ -18,7 +18,14 @@ important, junks the obvious, and helps unsubscribe from marketing lists.
 
 ## Status
 
-Milestone 1 — plumbing. Prove the Bridge → IMAP pipe before any AI.
+Milestone 3 — agentic loop + memory (shadow / local-only). The agent fetches new
+mail, recalls sender reputation from SQLite, classifies, decides intended actions,
+and logs everything. Nothing is executed against the mailbox yet.
+
+```sh
+uv run python scripts/triage_run.py              # triage new mail since last run
+uv run python scripts/triage_run.py --recent 25  # re-runnable: most recent 25
+```
 
 ## Setup
 

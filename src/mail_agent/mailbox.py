@@ -119,14 +119,31 @@ def _strip_html(html: str) -> str:
 def fetch_recent(client: IMAPClient, folder: str = "INBOX", limit: int = 30) -> list[EmailSummary]:
     """Fetch the most recent `limit` messages from `folder`, newest first."""
     client.select_folder(folder, readonly=True)
-    uids = client.search(["ALL"])
-    uids = sorted(uids)[-limit:]
+    uids = sorted(client.search(["ALL"]))[-limit:]
+    return _fetch_summaries(client, uids)
+
+
+def fetch_new(
+    client: IMAPClient, folder: str = "INBOX", last_uid: int = 0, max_count: int = 50
+) -> list[EmailSummary]:
+    """Fetch messages with UID greater than `last_uid`, oldest first.
+
+    Used for incremental triage: only mail that has arrived since the last run.
+    """
+    client.select_folder(folder, readonly=True)
+    uids = sorted(u for u in client.search(["UID", f"{last_uid + 1}:*"]) if u > last_uid)
+    return _fetch_summaries(client, uids[:max_count], newest_first=False)
+
+
+def _fetch_summaries(
+    client: IMAPClient, uids: list[int], newest_first: bool = True
+) -> list[EmailSummary]:
     if not uids:
         return []
-
+    order = reversed(uids) if newest_first else uids
     fetched = client.fetch(uids, ["RFC822"])
     summaries: list[EmailSummary] = []
-    for uid in reversed(uids):  # newest first
+    for uid in order:
         raw = fetched.get(uid, {}).get(b"RFC822")
         if not raw:
             continue

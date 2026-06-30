@@ -58,13 +58,22 @@ Never recommend unsubscribing from important, personal, or transactional mail.
 Respond ONLY with the structured fields."""
 
 
-def classify(email: EmailSummary, model: str = MODEL) -> Classification:
-    """Classify one email. Returns a validated Classification."""
+def classify(
+    email: EmailSummary, model: str = MODEL, memory_hint: str | None = None
+) -> Classification:
+    """Classify one email. Returns a validated Classification.
+
+    `memory_hint` is an optional note from sender history (see memory.py) that
+    is appended to the prompt so past decisions inform the current one.
+    """
+    content = email.for_prompt()
+    if memory_hint:
+        content += f"\n\nMemory: {memory_hint}"
     response = ollama.chat(
         model=model,
         messages=[
             {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": email.for_prompt()},
+            {"role": "user", "content": content},
         ],
         format=Classification.model_json_schema(),
         options={
