@@ -112,5 +112,6 @@ class TriageAgent:
                     )
                     report.notified += 1
                 case "queue_delete" | "queue_unsubscribe":
-                    self.memory.enqueue(action.kind.removeprefix("queue_"), msg, action.detail)
-                    report.queued += 1
+                    kind = action.kind.removeprefix("queue_")
+                    if self.memory.enqueue(kind, msg, action.detail) is not None:
+                        report.queued += 1

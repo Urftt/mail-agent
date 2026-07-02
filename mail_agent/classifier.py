@@ -33,7 +33,8 @@ Mail may be in Dutch or English. Classify each email into exactly one category:
 
 Set urgent=true only if the owner should look at this today (security incidents, \
 deadlines, a human waiting for an answer, time-critical logistics). Marketing and \
-newsletters are never urgent. Keep reason to one short sentence."""
+newsletters are never urgent. Routine terms-of-service, privacy-policy, or price-change \
+announcements are account mail but NOT urgent. Keep reason to one short sentence."""
 
 
 def classify(llm: OllamaClient, msg: EmailMessage) -> Classification:

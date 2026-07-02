@@ -35,10 +35,17 @@ def main() -> None:
     p_review = sub.add_parser("review", help="inspect and resolve the queued destructive actions")
     review_sub = p_review.add_subparsers(dest="review_command")
     review_sub.add_parser("list", help="show pending actions (default)")
-    p_approve = review_sub.add_parser("approve", help="execute queued action(s)")
-    p_approve.add_argument("ids", type=int, nargs="+")
-    p_reject = review_sub.add_parser("reject", help="dismiss queued action(s); teaches the agent to back off")
-    p_reject.add_argument("ids", type=int, nargs="+")
+    for name, help_text in (
+        ("approve", "execute queued action(s)"),
+        ("reject", "dismiss queued action(s); teaches the agent to back off"),
+    ):
+        p = review_sub.add_parser(name, help=help_text)
+        p.add_argument("ids", type=int, nargs="*")
+        p.add_argument("--sender", help="resolve all pending actions from this address")
+
+    p_dec = sub.add_parser("decisions", help="audit recent classification decisions")
+    p_dec.add_argument("--last", type=int, default=50)
+    p_dec.add_argument("--category", choices=[c.value for c in Category])
 
     p_correct = sub.add_parser("correct", help="teach the agent the right category for a sender")
     p_correct.add_argument("sender", help="email address")
@@ -78,6 +85,8 @@ def dispatch(args: argparse.Namespace, cfg: Config, memory: Memory) -> None:
                     print("Run `mail-agent review` to approve or reject queued actions.")
         case "review":
             _review(args, cfg, memory)
+        case "decisions":
+            _decisions(args, memory)
         case "correct":
             memory.set_correction(args.sender, Category(args.category), args.note)
             print(f"Noted: mail from {args.sender.lower()} is {args.category} from now on.")
@@ -93,22 +102,46 @@ def _review(args: argparse.Namespace, cfg: Config, memory: Memory) -> None:
             print("Review queue is empty.")
             return
         print(f"{len(pending)} pending action(s):\n")
-        for a in pending:
-            extra = f" → {a.payload['url']}" if a.kind == "unsubscribe" else ""
-            print(f"  #{a.id:<4} {a.kind:<12} {a.sender:<40.40} {a.subject:<50.50}{extra}")
-        print("\nUse `mail-agent review approve <id>…` or `mail-agent review reject <id>…`.")
+        for a in sorted(pending, key=lambda a: (a.kind, a.sender, a.id)):
+            print(f"  #{a.id:<4} {a.kind:<12} {a.sender:<40.40} {a.subject:<50.50}")
+        print(
+            "\nUse `mail-agent review approve|reject <id>… [--sender addr]`. "
+            "Rejecting teaches the agent to back off for that sender."
+        )
         return
-    for action_id in args.ids:
-        action = memory.get_action(action_id)
+    pairs = [(i, memory.get_action(i)) for i in args.ids]
+    if args.sender:
+        pairs += [(a.id, a) for a in memory.pending_for_sender(args.sender)]
+    if not pairs:
+        raise SystemExit("Give one or more action ids and/or --sender.")
+    for action_id, action in pairs:
         if action is None or action.status != "pending":
             print(f"  #{action_id}: not a pending action, skipped.")
             continue
         if command == "approve":
             outcome = review_mod.execute(cfg, memory, action)
-            print(f"  #{action_id} {action.kind} {action.sender}: {outcome}")
+            print(f"  #{action.id} {action.kind} {action.sender}: {outcome}")
         else:
             review_mod.reject(memory, action)
-            print(f"  #{action_id} {action.kind} {action.sender}: rejected (agent will back off)")
+            print(f"  #{action.id} {action.kind} {action.sender}: rejected (agent will back off)")
+
+
+def _decisions(args: argparse.Namespace, memory: Memory) -> None:
+    rows = memory.recent_decisions(limit=args.last, category=args.category)
+    if not rows:
+        print("No decisions logged yet. Run `mail-agent run` first.")
+        return
+    print(f"Last {len(rows)} decision(s), newest first:\n")
+    for r in reversed(rows):
+        flag = "❗" if r["urgent"] else "  "
+        print(
+            f"{flag}{r['category']:<14} ({r['confidence']:.2f}, {r['source']:<10}) "
+            f"{r['sender']:<40.40} {r['subject']:<55.55}"
+        )
+    print(
+        "\nDisagree with one? `mail-agent correct <sender> <category>` — "
+        "your word permanently overrides the model for that sender."
+    )
 
 
 if __name__ == "__main__":

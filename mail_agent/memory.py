@@ -184,14 +184,15 @@ class Memory:
 
     # -- review queue --------------------------------------------------------
 
-    def enqueue(self, kind: str, msg: EmailMessage, payload: dict | None = None) -> int:
-        # One pending entry per (kind, message) is enough.
+    def enqueue(self, kind: str, msg: EmailMessage, payload: dict | None = None) -> int | None:
+        """Queue a destructive intent. Returns the new id, or None if an
+        identical intent is already pending (re-triaging must not re-queue)."""
         row = self._db.execute(
             "SELECT id FROM action_queue WHERE kind = ? AND message_id = ? AND status = 'pending'",
             (kind, msg.message_id),
         ).fetchone()
         if row and msg.message_id:
-            return row["id"]
+            return None
         with self._db:
             cur = self._db.execute(
                 "INSERT INTO action_queue (ts, kind, message_id, folder, uid, sender, subject, payload) "
@@ -202,7 +203,7 @@ class Memory:
                     msg.message_id,
                     msg.folder,
                     msg.uid,
-                    msg.sender,
+                    msg.sender.lower(),
                     msg.subject,
                     json.dumps(payload or {}),
                 ),
@@ -242,6 +243,28 @@ class Memory:
             payload=json.loads(row["payload"]),
             status=row["status"],
         )
+
+    def pending_for_sender(self, sender: str) -> list[QueuedAction]:
+        rows = self._db.execute(
+            "SELECT * FROM action_queue WHERE status = 'pending' AND sender = ? ORDER BY id",
+            (sender.lower(),),
+        ).fetchall()
+        return [self._to_queued(r) for r in rows]
+
+    def recent_decisions(self, limit: int = 50, category: str | None = None) -> list[dict]:
+        """Latest decision per message (a message re-triaged by overlapping
+        --recent runs shows only its newest verdict)."""
+        query = (
+            "SELECT * FROM decisions WHERE id IN "
+            "(SELECT MAX(id) FROM decisions GROUP BY COALESCE(NULLIF(message_id, ''), id))"
+        )
+        args: list = []
+        if category:
+            query += " AND category = ?"
+            args.append(category)
+        query += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._db.execute(query, args).fetchall()]
 
     # -- incremental state ---------------------------------------------------
 
