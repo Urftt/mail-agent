@@ -60,15 +60,22 @@ uv sync
 ## Use
 
 ```sh
+uv run mail-agent web                 # review UI on http://127.0.0.1:8765 — the comfortable way
 uv run mail-agent run                 # triage mail that arrived since last run
 uv run mail-agent run --recent 25    # (re)triage the last 25 messages
 uv run mail-agent run --live-labels  # same, but actually apply ai-* labels
+uv run mail-agent decisions           # audit recent classifications
 uv run mail-agent review              # list queued deletes/unsubscribes
 uv run mail-agent review approve 3 4  # execute queued actions
 uv run mail-agent review reject 5     # dismiss + teach the agent to back off
+uv run mail-agent review reject --sender jobs-listings@linkedin.com
 uv run mail-agent correct spam@example.com junk
 uv run mail-agent stats
 ```
+
+The web UI (`mail-agent web`) is the same memory with buttons: approve/reject
+queued actions (per item or per sender), one-click "teach" corrections on any
+decision, and a button to trigger a triage run. Loopback only, zero JS.
 
 Set `NTFY_TOPIC` in `.env` to get push notifications via [ntfy](https://ntfy.sh);
 without it, notifications print to the console.

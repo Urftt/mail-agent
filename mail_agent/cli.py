@@ -54,6 +54,9 @@ def main() -> None:
 
     sub.add_parser("stats", help="show what the agent has learned and done")
 
+    p_web = sub.add_parser("web", help="local review UI (loopback only)")
+    p_web.add_argument("--port", type=int, default=8765)
+
     args = parser.parse_args()
     cfg = Config.from_env()
     memory = Memory(cfg.db_path)
@@ -92,6 +95,11 @@ def dispatch(args: argparse.Namespace, cfg: Config, memory: Memory) -> None:
             print(f"Noted: mail from {args.sender.lower()} is {args.category} from now on.")
         case "stats":
             print(json.dumps(memory.stats(), indent=2))
+        case "web":
+            from .web import create_app
+
+            print(f"Review UI on http://127.0.0.1:{args.port}")
+            create_app(cfg).run(host="127.0.0.1", port=args.port)
 
 
 def _review(args: argparse.Namespace, cfg: Config, memory: Memory) -> None:
