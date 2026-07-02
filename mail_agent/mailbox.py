@@ -13,6 +13,7 @@ import email
 import email.policy
 import email.utils
 import re
+import ssl
 from email.message import EmailMessage as PyEmailMessage
 
 from imapclient import IMAPClient
@@ -33,7 +34,12 @@ class Mailbox:
         self._client = IMAPClient(
             self._cfg.imap_host, port=self._cfg.imap_port, ssl=False, timeout=30
         )
-        self._client.starttls()
+        # Bridge's cert is self-signed and the connection never leaves
+        # localhost, so skipping verification loses nothing.
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        self._client.starttls(ssl_context=ctx)
         self._client.login(self._cfg.imap_username, self._cfg.imap_password)
         return self
 
