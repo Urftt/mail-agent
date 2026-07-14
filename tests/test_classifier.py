@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from mail_agent.classifier import (
+    CategoryRouteClassifier,
     FallbackClassifier,
     GuardedHybridClassifier,
     HeuristicClassifier,
@@ -135,6 +136,53 @@ class FallbackClassifierTests(unittest.TestCase):
         self.assertTrue(result.source.endswith("fallback"))
         self.assertIn("model-fallback:TimeoutError", result.signals)
         self.assertIn("fallback", result.rationale.casefold())
+
+
+class CategoryRouteClassifierTests(unittest.TestCase):
+    class StaticClassifier:
+        def __init__(self, result: Classification) -> None:
+            self.result = result
+
+        def classify(self, mail: MailMessage) -> Classification:
+            return self.result
+
+    def test_owner_category_route_changes_only_destination(self) -> None:
+        base = Classification(
+            category=Category.MARKETING,
+            confidence=0.91,
+            rationale="Promotional list mail.",
+            destination="Marketing",
+            source="ollama+guards",
+        )
+        classifier = CategoryRouteClassifier(
+            self.StaticClassifier(base),
+            {Category.MARKETING: "Socials"},
+        )
+
+        result = classifier.classify(message())
+
+        self.assertEqual(result.category, Category.MARKETING)
+        self.assertEqual(result.destination, "Socials")
+        self.assertEqual(result.confidence, 0.91)
+        self.assertIn("category-route:marketing", result.signals)
+
+    def test_precise_user_rule_outranks_category_route(self) -> None:
+        base = Classification(
+            category=Category.MARKETING,
+            confidence=0.99,
+            rationale="Matched an exact owner rule.",
+            destination="VIP Offers",
+            source="user-rule",
+        )
+        classifier = CategoryRouteClassifier(
+            self.StaticClassifier(base),
+            {Category.MARKETING: "Socials"},
+        )
+
+        result = classifier.classify(message())
+
+        self.assertEqual(result.destination, "VIP Offers")
+        self.assertEqual(result.source, "user-rule")
 
 
 class GuardedHybridClassifierTests(unittest.TestCase):

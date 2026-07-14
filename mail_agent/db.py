@@ -77,6 +77,13 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS category_routes (
+    category TEXT PRIMARY KEY,
+    destination TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -323,6 +330,46 @@ class Database:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def set_category_route(self, category: Category, destination: str) -> None:
+        timestamp = _now()
+        self.connection.execute(
+            """
+            INSERT INTO category_routes (
+                category, destination, created_at, updated_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(category) DO UPDATE SET
+                destination = excluded.destination,
+                updated_at = excluded.updated_at
+            """,
+            (category.value, destination, timestamp, timestamp),
+        )
+        self.connection.commit()
+
+    def load_category_routes(self) -> dict[Category, str]:
+        rows = self.connection.execute(
+            "SELECT category, destination FROM category_routes ORDER BY category"
+        ).fetchall()
+        return {Category(str(row["category"])): str(row["destination"]) for row in rows}
+
+    def list_category_routes(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT category, destination, created_at, updated_at "
+            "FROM category_routes ORDER BY category"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def destination_choices(self) -> list[str]:
+        rows = self.connection.execute(
+            """
+            SELECT destination FROM messages
+            UNION SELECT correct_destination FROM feedback
+            UNION SELECT destination FROM routing_rules
+            UNION SELECT destination FROM category_routes
+            ORDER BY destination COLLATE NOCASE
+            """
+        ).fetchall()
+        return [str(row["destination"]) for row in rows if str(row["destination"]).strip()]
+
     def list_decisions(self, *, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.connection.execute(
             """
@@ -520,6 +567,9 @@ class Database:
         active_rules = self.connection.execute(
             "SELECT COUNT(*) FROM routing_rules WHERE enabled = 1"
         ).fetchone()[0]
+        category_routes = self.connection.execute(
+            "SELECT COUNT(*) FROM category_routes"
+        ).fetchone()[0]
         category_rows = self.connection.execute(
             """
             SELECT
@@ -539,6 +589,7 @@ class Database:
             "unreviewed": int(totals["unreviewed"] or 0),
             "corrected": int(corrected or 0),
             "active_rules": int(active_rules or 0),
+            "category_routes": int(category_routes or 0),
             "categories": {str(row["category"]): int(row["count"]) for row in category_rows},
         }
 

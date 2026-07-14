@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from mail_agent.bridge import ProtonBridgeClient
-from mail_agent.classifier import GuardedHybridClassifier, HeuristicClassifier
+from mail_agent.classifier import (
+    CategoryRouteClassifier,
+    GuardedHybridClassifier,
+    HeuristicClassifier,
+)
 from mail_agent.config import Settings
 from mail_agent.db import Database
 from mail_agent.lock import ScanLock
@@ -27,11 +32,12 @@ def build_classifier(
     override: str | None = None,
 ):
     rules = database.load_rules()
+    category_routes = database.load_category_routes()
     name = override or settings.classifier
     if name == "heuristic":
-        return HeuristicClassifier(rules)
-    if name == "ollama":
-        return GuardedHybridClassifier(
+        classifier = HeuristicClassifier(rules)
+    elif name == "ollama":
+        classifier = GuardedHybridClassifier(
             model=OllamaClassifier(
                 base_url=settings.ollama_url,
                 model=settings.ollama_model,
@@ -40,7 +46,9 @@ def build_classifier(
             baseline=HeuristicClassifier(),
             rules=rules,
         )
-    raise ValueError(f"unsupported classifier: {name}")
+    else:
+        raise ValueError(f"unsupported classifier: {name}")
+    return CategoryRouteClassifier(classifier, category_routes)
 
 
 def build_policy(settings: Settings, *, execute_requested: bool) -> DecisionPolicy:
@@ -83,6 +91,7 @@ def scan_mail(
     classifier_override: str | None = None,
     reprocess: bool = False,
     execute_requested: bool = False,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[ScannedMessage]:
     if not 1 <= limit <= 250:
         raise ValueError("scan limit must be between 1 and 250")
@@ -119,11 +128,18 @@ def scan_mail(
                         external_uid=uid,
                     )
                 ][:limit]
-            for message in bridge.fetch_messages(selected_uids):
+            total = len(selected_uids)
+            if progress_callback is not None:
+                progress_callback(0, total)
+            for processed, message in enumerate(
+                bridge.fetch_messages(selected_uids), start=1
+            ):
                 result = service.process(
                     message,
                     mover=bridge if execute_requested else None,
                 )
                 scanned.append(ScannedMessage(message=message, result=result))
+                if progress_callback is not None:
+                    progress_callback(processed, total)
 
     return scanned

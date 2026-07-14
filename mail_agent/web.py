@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 import sqlite3
@@ -18,7 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from mail_agent.config import Settings, write_env_file
 from mail_agent.db import Database
-from mail_agent.models import Category
+from mail_agent.models import CATEGORY_DESTINATIONS, Category
 from mail_agent.operations import scan_mail
 from mail_agent.rules import RoutingRule
 from mail_agent.web_views import (
@@ -50,6 +51,13 @@ def _destination(value: str) -> str:
     return value
 
 
+def _form_destination(form: dict[str, str]) -> str:
+    value = _form_value(form, "destination", limit=255)
+    if value == "__custom__":
+        value = _form_value(form, "custom_destination", limit=255)
+    return _destination(value)
+
+
 def _safe_return_to(value: str, default: str = "/") -> str:
     value = value[:1_000]
     parsed = urlsplit(value)
@@ -75,6 +83,17 @@ class WebApplication:
     ) -> None:
         self._settings = settings
         self._settings_lock = threading.RLock()
+        self._scan_lock = threading.RLock()
+        self._scan_generation = 0
+        self._scan_status: dict[str, Any] = {
+            "state": "idle",
+            "processed": 0,
+            "total": 0,
+            "requested": 0,
+            "count": 0,
+            "classifier": settings.classifier,
+            "error": "",
+        }
         self.database_path = database_path or settings.db_path
         self.env_path = env_path.expanduser()
         self.csrf_token = csrf_token or secrets.token_urlsafe(32)
@@ -90,6 +109,18 @@ class WebApplication:
     def summary(self) -> dict[str, Any]:
         with self.database() as database:
             return database.dashboard_summary()
+
+    def scan_status(self) -> dict[str, Any]:
+        with self._scan_lock:
+            return dict(self._scan_status)
+
+    def _destination_choices(self, database: Database) -> list[str]:
+        choices = {
+            *CATEGORY_DESTINATIONS.values(),
+            *self.settings.allowed_destinations,
+            *database.destination_choices(),
+        }
+        return sorted(choices, key=lambda value: value.casefold())
 
     def review(
         self,
@@ -117,6 +148,7 @@ class WebApplication:
                 review_state=review_state,
                 query=query,
             )
+            destinations = self._destination_choices(database)
         settings = self.settings
         return review_page(
             messages=messages,
@@ -127,6 +159,8 @@ class WebApplication:
             category_filter=category_value,
             review_state=review_state,
             query=query,
+            destinations=destinations,
+            scan_status=self.scan_status(),
             dry_run=settings.dry_run,
             notice=notice,
             error=error,
@@ -136,12 +170,14 @@ class WebApplication:
         with self.database() as database:
             summary = database.dashboard_summary()
             context = database.message_context(message_id)
+            destinations = self._destination_choices(database)
         if context is None:
             return None
         return message_page(
             message=context,
             summary=summary,
             csrf_token=self.csrf_token,
+            destinations=destinations,
             dry_run=self.settings.dry_run,
             notice=notice,
             error=error,
@@ -151,8 +187,12 @@ class WebApplication:
         with self.database() as database:
             summary = database.dashboard_summary()
             rules = database.list_rules()
+            category_routes = database.list_category_routes()
+            destinations = self._destination_choices(database)
         return rules_page(
             rules=rules,
+            category_routes=category_routes,
+            destinations=destinations,
             summary=summary,
             csrf_token=self.csrf_token,
             dry_run=self.settings.dry_run,
@@ -208,10 +248,16 @@ class WebApplication:
     def correct(self, form: dict[str, str]) -> tuple[int, bool]:
         message_id = int(_form_value(form, "message_id", limit=20))
         category = Category(_form_value(form, "category", limit=40))
-        destination = _destination(_form_value(form, "destination", limit=255))
+        destination = _form_destination(form)
         note = _form_value(form, "note")
         learn_scope = _form_value(form, "learn_scope", limit=40) or "none"
-        if learn_scope not in {"none", "sender_email", "sender_domain", "subject"}:
+        if learn_scope not in {
+            "none",
+            "category",
+            "sender_email",
+            "sender_domain",
+            "subject",
+        }:
             raise ValueError("unsupported learning scope")
 
         rule_created = False
@@ -220,7 +266,10 @@ class WebApplication:
             if message is None:
                 raise ValueError(f"message {message_id} does not exist")
             rule: RoutingRule | None = None
-            if learn_scope != "none":
+            if learn_scope == "category":
+                database.set_category_route(category, destination)
+                rule_created = True
+            elif learn_scope != "none":
                 if learn_scope == "sender_email":
                     raw_value = str(message["sender_email"])
                 elif learn_scope == "sender_domain":
@@ -270,7 +319,7 @@ class WebApplication:
             field=_form_value(form, "field", limit=100),
             pattern=_form_value(form, "pattern", limit=500),
             category=Category(_form_value(form, "category", limit=40)),
-            destination=_destination(_form_value(form, "destination", limit=255)),
+            destination=_form_destination(form),
             priority=priority,
         )
         with self.database() as database:
@@ -284,6 +333,13 @@ class WebApplication:
         with self.database() as database:
             database.set_rule_enabled(rule_id, enabled=enabled_value == "true")
         return rule_id
+
+    def set_category_route(self, form: dict[str, str]) -> Category:
+        category = Category(_form_value(form, "category", limit=40))
+        destination = _form_destination(form)
+        with self.database() as database:
+            database.set_category_route(category, destination)
+        return category
 
     def save_setup(self, form: dict[str, str]) -> None:
         username = _form_value(form, "username", limit=500)
@@ -304,21 +360,79 @@ class WebApplication:
                 classifier=classifier,
             )
 
-    def scan(self, form: dict[str, str]) -> int:
+    def start_scan(self, form: dict[str, str]) -> dict[str, Any]:
         limit = int(_form_value(form, "limit", limit=4) or "5")
         if not 1 <= limit <= 10:
             raise ValueError("web scans are limited to 1–10 messages")
         classifier = _form_value(form, "classifier", limit=40)
         if classifier not in {"heuristic", "ollama"}:
             raise ValueError("classifier must be heuristic or ollama")
-        scanned = scan_mail(
-            self.settings,
-            database_path=self.database_path,
-            limit=limit,
-            classifier_override=classifier,
-            execute_requested=False,
+        settings = self.settings
+        settings.require_imap_credentials()
+        with self._scan_lock:
+            if self._scan_status["state"] == "running":
+                raise ValueError("a mail scan is already running")
+            self._scan_generation += 1
+            generation = self._scan_generation
+            self._scan_status = {
+                "state": "running",
+                "processed": 0,
+                "total": 0,
+                "requested": limit,
+                "count": 0,
+                "classifier": classifier,
+                "error": "",
+            }
+            status = dict(self._scan_status)
+        worker = threading.Thread(
+            target=self._run_scan,
+            args=(generation, settings, limit, classifier),
+            name=f"sol-scan-{generation}",
+            daemon=True,
         )
-        return len(scanned)
+        worker.start()
+        return status
+
+    def _run_scan(
+        self,
+        generation: int,
+        settings: Settings,
+        limit: int,
+        classifier: str,
+    ) -> None:
+        def progress(processed: int, total: int) -> None:
+            with self._scan_lock:
+                if generation != self._scan_generation:
+                    return
+                self._scan_status["processed"] = processed
+                self._scan_status["total"] = total
+
+        try:
+            scanned = scan_mail(
+                settings,
+                database_path=self.database_path,
+                limit=limit,
+                classifier_override=classifier,
+                execute_requested=False,
+                progress_callback=progress,
+            )
+        except Exception as exc:
+            with self._scan_lock:
+                if generation == self._scan_generation:
+                    self._scan_status.update(
+                        state="error",
+                        error=f"{type(exc).__name__}: {exc}"[:500],
+                    )
+        else:
+            with self._scan_lock:
+                if generation == self._scan_generation:
+                    self._scan_status.update(
+                        state="completed",
+                        processed=len(scanned),
+                        total=len(scanned),
+                        count=len(scanned),
+                        error="",
+                    )
 
 
 class MailroomServer(ThreadingHTTPServer):
@@ -360,6 +474,7 @@ class MailroomHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header(
             "Permissions-Policy",
@@ -368,8 +483,8 @@ class MailroomHandler(BaseHTTPRequestHandler):
         self.send_header(
             "Content-Security-Policy",
             "default-src 'none'; style-src 'self'; script-src 'self'; "
-            "img-src 'self' data:; form-action 'self'; base-uri 'none'; "
-            "frame-ancestors 'none'",
+            "connect-src 'self'; img-src 'self' data:; form-action 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'",
         )
 
     def _send(self, status: int, body: bytes, content_type: str, *, cache: bool = False) -> None:
@@ -377,13 +492,17 @@ class MailroomHandler(BaseHTTPRequestHandler):
         self._security_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-store")
+        self.send_header("Cache-Control", "no-cache" if cache else "no-store")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def _html(self, html: str, status: int = HTTPStatus.OK) -> None:
         self._send(status, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _json(self, value: object, status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
 
     def _reject_host(self) -> bool:
         if self._host_allowed():
@@ -430,6 +549,9 @@ class MailroomHandler(BaseHTTPRequestHandler):
         notice = query.get("notice", "")[:500]
         error = query.get("error", "")[:500]
         app = self.server.application
+        if path == "/api/scan-status":
+            self._json(app.scan_status())
+            return
         if path == "/":
             self._html(app.review(query, notice=notice, error=error))
             return
@@ -503,9 +625,9 @@ class MailroomHandler(BaseHTTPRequestHandler):
                     form.get("return_to", f"/messages/{message_id}")
                 )
                 message = (
-                    "Correction saved and future-mail rule created."
+                    "Adjustment saved and routing lesson remembered."
                     if learned
-                    else "Correction saved for this message."
+                    else "Adjustment saved for this message."
                 )
                 self._redirect(destination, notice=message)
             elif path == "/rules/add":
@@ -514,17 +636,25 @@ class MailroomHandler(BaseHTTPRequestHandler):
             elif path == "/rules/toggle":
                 app.toggle_rule(form)
                 self._redirect("/rules", notice="Rule state updated.")
+            elif path == "/routes/category":
+                category = app.set_category_route(form)
+                self._redirect(
+                    "/rules",
+                    notice=f"Default destination saved for {category.value} mail.",
+                )
             elif path == "/setup":
                 app.save_setup(form)
                 self._redirect("/setup", notice="Bridge credentials saved locally.")
             elif path == "/scan":
-                count = app.scan(form)
-                noun = "message" if count == 1 else "messages"
-                self._redirect("/", notice=f"Scanned {count} new {noun} in shadow mode.")
+                app.start_scan(form)
+                self._redirect(
+                    return_to,
+                    notice="Scan started. Keep reviewing while the model works.",
+                )
             else:
                 self._html(app.not_found(), HTTPStatus.NOT_FOUND)
         except (UnicodeError, ValueError, RuntimeError, OSError, sqlite3.Error, re.error) as exc:
-            if path.startswith("/rules"):
+            if path.startswith("/rules") or path == "/routes/category":
                 target = "/rules"
             elif path == "/setup":
                 target = "/setup"

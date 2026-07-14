@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 from unittest.mock import patch
@@ -122,6 +125,33 @@ class WebApplicationTests(unittest.TestCase):
         self.assertEqual(rules[0]["field"], "sender_domain")
         self.assertEqual(rules[0]["pattern"], r"^shop\.example$")
 
+    def test_destination_only_correction_can_teach_category_route(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = str(Path(directory) / "mail.sqlite3")
+            message_id = seed(db_path)
+            app = WebApplication(settings=settings(), database_path=db_path)
+
+            corrected_id, learned = app.correct(
+                {
+                    "message_id": str(message_id),
+                    "category": "personal",
+                    "destination": "__custom__",
+                    "custom_destination": "Socials",
+                    "learn_scope": "category",
+                    "note": "The category was right; only the destination changed.",
+                }
+            )
+            with Database(db_path) as database:
+                routes = database.load_category_routes()
+            html = app.review({"state": "all"})
+
+        self.assertEqual(corrected_id, message_id)
+        self.assertTrue(learned)
+        self.assertEqual(routes, {Category.PERSONAL: "Socials"})
+        self.assertIn('<select name="destination"', html)
+        self.assertIn('<option value="Socials">Socials</option>', html)
+        self.assertIn("Leave either one unchanged", html)
+
     def test_latest_lesson_for_same_domain_supersedes_earlier_rule(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "mail.sqlite3")
@@ -185,17 +215,61 @@ class WebApplicationTests(unittest.TestCase):
     def test_web_scan_is_always_shadow_mode(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "mail.sqlite3")
-            app = WebApplication(settings=settings(), database_path=db_path)
+            configured = replace(
+                settings(), imap_user="bridge-user", imap_password="bridge-password"
+            )
+            app = WebApplication(settings=configured, database_path=db_path)
 
-            with patch("mail_agent.web.scan_mail", return_value=[]) as scan_mail:
-                count = app.scan({"limit": "3", "classifier": "heuristic"})
+            with patch(
+                "mail_agent.web.scan_mail", return_value=[object(), object(), object()]
+            ) as scan_mail:
+                started = app.start_scan({"limit": "3", "classifier": "heuristic"})
+                deadline = time.monotonic() + 2
+                while app.scan_status()["state"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                completed = app.scan_status()
 
-        self.assertEqual(count, 0)
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(completed["count"], 3)
         scan_mail.assert_called_once()
         call = scan_mail.call_args.kwargs
         self.assertEqual(call["limit"], 3)
         self.assertEqual(call["classifier_override"], "heuristic")
         self.assertFalse(call["execute_requested"])
+        self.assertIn("progress_callback", call)
+
+    def test_scan_returns_immediately_and_rejects_a_second_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            configured = replace(
+                settings(), imap_user="bridge-user", imap_password="bridge-password"
+            )
+            app = WebApplication(
+                settings=configured,
+                database_path=str(Path(directory) / "mail.sqlite3"),
+            )
+            worker_started = threading.Event()
+            release_worker = threading.Event()
+
+            def slow_scan(*args, **kwargs):
+                worker_started.set()
+                release_worker.wait(timeout=2)
+                return []
+
+            with patch("mail_agent.web.scan_mail", side_effect=slow_scan):
+                before = time.monotonic()
+                app.start_scan({"limit": "10", "classifier": "ollama"})
+                elapsed = time.monotonic() - before
+                self.assertTrue(worker_started.wait(timeout=1))
+                with self.assertRaisesRegex(ValueError, "already running"):
+                    app.start_scan({"limit": "3", "classifier": "heuristic"})
+                release_worker.set()
+                deadline = time.monotonic() + 2
+                while app.scan_status()["state"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+        self.assertLess(elapsed, 0.25)
+        self.assertEqual(app.scan_status()["state"], "completed")
 
     def test_server_enforces_host_header_and_csrf(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -232,7 +306,7 @@ class WebApplicationTests(unittest.TestCase):
                 response = connection.getresponse()
                 body = response.read().decode("utf-8")
                 self.assertEqual(response.status, 200)
-                self.assertIn("Review what", body)
+                self.assertIn("Review mail.", body)
                 self.assertIn("Content-Security-Policy", response.headers)
                 connection.close()
 
@@ -254,6 +328,81 @@ class WebApplicationTests(unittest.TestCase):
             finally:
                 server.server_close()
                 thread.join(timeout=3)
+
+    def test_scan_post_redirects_while_worker_runs_and_status_api_reports_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            configured = replace(
+                settings(), imap_user="bridge-user", imap_password="bridge-password"
+            )
+            app = WebApplication(
+                settings=configured,
+                database_path=str(Path(directory) / "mail.sqlite3"),
+                csrf_token="expected-token",
+            )
+            worker_started = threading.Event()
+            release_worker = threading.Event()
+
+            def slow_scan(*args, **kwargs):
+                kwargs["progress_callback"](0, 2)
+                worker_started.set()
+                release_worker.wait(timeout=3)
+                kwargs["progress_callback"](2, 2)
+                return [object(), object()]
+
+            try:
+                server = create_server(application=app, port=0)
+            except PermissionError:
+                self.skipTest("sandbox does not permit loopback sockets")
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            port = int(server.server_address[1])
+            try:
+                with patch("mail_agent.web.scan_mail", side_effect=slow_scan):
+                    payload = urlencode(
+                        {
+                            "csrf": "expected-token",
+                            "limit": "10",
+                            "classifier": "ollama",
+                        }
+                    )
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    before = time.monotonic()
+                    connection.request(
+                        "POST",
+                        "/scan",
+                        body=payload,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    response = connection.getresponse()
+                    response.read()
+                    elapsed = time.monotonic() - before
+                    self.assertEqual(response.status, 303)
+                    self.assertIn("Scan+started", response.headers["Location"])
+                    connection.close()
+                    self.assertTrue(worker_started.wait(timeout=1))
+
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    connection.request("GET", "/api/scan-status")
+                    response = connection.getresponse()
+                    status = json.loads(response.read().decode("utf-8"))
+                    connection.close()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(status["state"], "running")
+                    self.assertEqual(status["total"], 2)
+
+                    release_worker.set()
+                    deadline = time.monotonic() + 2
+                    while app.scan_status()["state"] == "running" and time.monotonic() < deadline:
+                        time.sleep(0.01)
+            finally:
+                release_worker.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(app.scan_status()["state"], "completed")
+        self.assertEqual(app.scan_status()["count"], 2)
 
     def test_non_loopback_bind_is_rejected(self) -> None:
         app = WebApplication(settings=settings(), database_path=":memory:")

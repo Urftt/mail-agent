@@ -22,6 +22,37 @@ def _category_options(current: object = "") -> str:
     )
 
 
+def _destination_options(destinations: list[str], current: object = "") -> str:
+    current_value = str(current or "")
+    values = list(dict.fromkeys([*destinations, current_value]))
+    options = "".join(
+        f'<option value="{_h(destination)}"'
+        f'{_selected(destination, current_value)}>{_h(destination)}</option>'
+        for destination in values
+        if destination
+    )
+    return options + '<option value="__custom__">Other destination…</option>'
+
+
+def _destination_field(
+    destinations: list[str],
+    *,
+    current: object,
+    label: str,
+    select_id: str,
+) -> str:
+    custom_id = f"{select_id}-custom"
+    return f"""<div class="destination-field">
+      <label for="{_h(select_id)}">{_h(label)}</label>
+      <select name="destination" id="{_h(select_id)}" data-destination-select required>
+        {_destination_options(destinations, current)}
+      </select>
+      <label class="sr-only" for="{_h(custom_id)}">Custom destination</label>
+      <input name="custom_destination" id="{_h(custom_id)}" maxlength="255" placeholder="New destination"
+        data-custom-destination hidden disabled>
+    </div>"""
+
+
 def _category_badge(category: object, *, corrected: bool = False) -> str:
     value = str(category or "unknown")
     css_value = "".join(
@@ -101,7 +132,7 @@ def layout(
       </a>
       <nav class="nav">
         {_nav_item('/', 'Review queue', active, 'review', int(summary.get('unreviewed', 0)))}
-        {_nav_item('/rules', 'Teaching rules', active, 'rules', int(summary.get('active_rules', 0)))}
+        {_nav_item('/rules', 'Teaching rules', active, 'rules', int(summary.get('active_rules', 0)) + int(summary.get('category_routes', 0)))}
         {_nav_item('/audit', 'Decision ledger', active, 'audit')}
         {_nav_item('/setup', 'Connection', active, 'setup')}
       </nav>
@@ -131,6 +162,8 @@ def review_page(
     category_filter: str,
     review_state: str,
     query: str,
+    destinations: list[str],
+    scan_status: dict[str, object],
     dry_run: bool,
     notice: str = "",
     error: str = "",
@@ -148,10 +181,36 @@ def review_page(
           <p>Run a safe scan or change the filters. New classifications will arrive here for review.</p>
         </section>"""
 
+    scan_state = str(scan_status.get("state", "idle"))
+    scan_running = scan_state == "running"
+    processed = int(scan_status.get("processed", 0))
+    total = int(scan_status.get("total", 0))
+    if scan_running:
+        scan_copy = (
+            f"Reviewed {processed} of {total} messages."
+            if total
+            else "Checking for unseen mail."
+        )
+    elif scan_state == "completed":
+        count = int(scan_status.get("count", 0))
+        scan_copy = f"Last scan added {count} message{'s' if count != 1 else ''}."
+    elif scan_state == "error":
+        scan_copy = str(scan_status.get("error") or "The scan failed.")
+    else:
+        scan_copy = "Scans stay in shadow mode. You can keep reviewing while Gemma works."
+
+    query_params = {"state": review_state}
+    if category_filter:
+        query_params["category"] = category_filter
+    if query:
+        query_params["q"] = query
+    current_url = "/?" + urlencode(query_params)
+
     if credentials_present:
         scan_control = f"""
-        <form class="scan-form js-busy-form" method="post" action="/scan">
+        <form class="scan-form" method="post" action="/scan">
           {_csrf(csrf_token)}
+          <input type="hidden" name="return_to" value="{_h(current_url)}">
           <label><span>Fetch</span><select name="limit" aria-label="Messages to scan">
             <option value="3">3 messages</option><option value="5" selected>5 messages</option>
             <option value="10">10 messages</option>
@@ -160,10 +219,15 @@ def review_page(
             <option value="ollama"{_selected('ollama', classifier)}>Gemma 4</option>
             <option value="heuristic"{_selected('heuristic', classifier)}>Fast fallback</option>
           </select></label>
-          <button class="button button--ink" type="submit" data-busy-label="Scanning…">
-            <span class="button-sun" aria-hidden="true"></span>Scan new mail
+          <button class="button button--ink" type="submit"{' disabled' if scan_running else ''}>
+            {'Gemma is working…' if scan_running else 'Fetch new mail'}
           </button>
-        </form>"""
+        </form>
+        <div class="scan-status scan-status--{_h(scan_state)}" data-scan-status
+          data-state="{_h(scan_state)}" aria-live="polite">
+          <span class="scan-pulse" aria-hidden="true"></span>
+          <span data-scan-copy>{_h(scan_copy)}</span>
+        </div>"""
     else:
         scan_control = """
         <div class="setup-callout">
@@ -171,9 +235,6 @@ def review_page(
           <a class="button button--ink" href="/setup">Connect Proton Bridge</a>
         </div>"""
 
-    query_params = {"state": review_state}
-    if category_filter:
-        query_params["category"] = category_filter
     all_url = "/?" + urlencode({**query_params, "state": "all"})
     unreviewed_url = "/?" + urlencode({**query_params, "state": "unreviewed"})
     reviewed_url = "/?" + urlencode({**query_params, "state": "reviewed"})
@@ -192,14 +253,14 @@ def review_page(
     body = f"""
     <header class="page-head page-head--review">
       <div>
-        <p class="eyebrow">Human-in-the-loop control desk</p>
-        <h1>Review what <em>Sol</em> decided.</h1>
-        <p class="lede">Accept the judgment, correct it once, or turn your correction into a durable rule.</p>
+        <p class="eyebrow">Triage queue</p>
+        <h1>Review mail.</h1>
+        <p class="lede">Confirm the category and destination. Teach only what should repeat.</p>
       </div>
       <dl class="scoreboard" aria-label="Mailbox review summary">
         <div><dt>Waiting</dt><dd>{int(summary.get('unreviewed', 0)):02d}</dd></div>
         <div><dt>Corrected</dt><dd>{int(summary.get('corrected', 0)):02d}</dd></div>
-        <div><dt>Learned rules</dt><dd>{int(summary.get('active_rules', 0)):02d}</dd></div>
+        <div><dt>Routing memory</dt><dd>{int(summary.get('active_rules', 0)) + int(summary.get('category_routes', 0)):02d}</dd></div>
       </dl>
     </header>
     <section class="control-strip" aria-label="Scan controls">{scan_control}</section>
@@ -215,7 +276,7 @@ def review_page(
       </form>
     </section>
     <div class="review-list" data-review-list>{cards}</div>
-    {_teach_dialog(csrf_token)}
+    {_teach_dialog(csrf_token, destinations)}
     """
     return layout(
         title="Review queue",
@@ -251,7 +312,6 @@ def _review_card(message: dict[str, object], csrf_token: str) -> str:
         </form>"""
     return f"""
     <article class="mail-card" data-review-card data-message-id="{message_id}">
-      <div class="mail-index" aria-hidden="true">{message_id:03d}</div>
       <div class="mail-main">
         <div class="mail-flags">
           {_category_badge(message.get('category'), corrected=bool(message.get('corrected')))}
@@ -263,26 +323,26 @@ def _review_card(message: dict[str, object], csrf_token: str) -> str:
         <p class="sender"><strong>{_h(message.get('sender_name') or message.get('sender_email'))}</strong>
           <span>{_h(message.get('sender_email'))}</span></p>
         <p class="preview">{_h(message.get('body_preview') or 'No text preview was stored.')}</p>
-        <blockquote>{_h(message.get('rationale'))}</blockquote>
-        <div class="route-line"><span>INBOX</span><i aria-hidden="true"></i>
-          <strong>{_h(message.get('destination'))}</strong></div>
+        <div class="mail-summary">
+          <span>To <strong>{_h(message.get('destination'))}</strong></span>
+          <span>{round(float(message.get('confidence') or 0) * 100)}% confidence</span>
+        </div>
       </div>
       <div class="mail-side">
-        {_confidence(message.get('confidence'))}
         <div class="card-actions">
           {accepted}
           <button class="button button--teach js-teach" type="button"
             data-message-id="{message_id}"
             data-subject="{_h(message.get('subject'))}"
             data-category="{_h(message.get('category'))}"
-            data-destination="{_h(message.get('destination'))}">Correct / teach</button>
-          <a class="text-link" href="/messages/{message_id}">Open evidence <span aria-hidden="true">↗</span></a>
+            data-destination="{_h(message.get('destination'))}">Adjust / teach</button>
+          <a class="text-link" href="/messages/{message_id}">Evidence</a>
         </div>
       </div>
     </article>"""
 
 
-def _teach_dialog(csrf_token: str) -> str:
+def _teach_dialog(csrf_token: str, destinations: list[str]) -> str:
     return f"""
     <dialog class="teach-dialog" id="teach-dialog">
       <form method="post" action="/review/correct" class="dialog-form">
@@ -290,18 +350,20 @@ def _teach_dialog(csrf_token: str) -> str:
         <input type="hidden" name="message_id" id="teach-message-id">
         <input type="hidden" name="return_to" id="teach-return-to" value="/">
         <div class="dialog-head">
-          <div><p class="eyebrow">Owner correction</p><h2>Teach Sol the distinction.</h2></div>
+          <div><p class="eyebrow">Review adjustment</p><h2>Change either field.</h2></div>
           <button class="icon-button js-dialog-close" type="button" aria-label="Close">×</button>
         </div>
         <p class="dialog-subject" id="teach-subject"></p>
+        <p class="dialog-help">Category describes what the mail is. Destination says where it belongs. Leave either one unchanged when it is already right.</p>
         <div class="form-grid">
-          <label>Correct category<select name="category" id="teach-category" required>
+          <label>Category · change if wrong<select name="category" id="teach-category" required>
             {_category_options()}
           </select></label>
-          <label>Correct destination<input name="destination" id="teach-destination" maxlength="255" required></label>
-          <label class="form-span">Apply this lesson to
+          {_destination_field(destinations, current='Inbox', label='Destination · change if wrong', select_id='teach-destination')}
+          <label class="form-span">Remember this adjustment for
             <select name="learn_scope">
-              <option value="none">Only correct this message</option>
+              <option value="none">This message only</option>
+              <option value="category">Future mail with this category</option>
               <option value="sender_email">Future mail from this exact address</option>
               <option value="sender_domain">Future mail from this domain</option>
               <option value="subject">This exact subject</option>
@@ -311,7 +373,7 @@ def _teach_dialog(csrf_token: str) -> str:
         </div>
         <div class="dialog-foot">
           <p>The original decision remains in the audit ledger.</p>
-          <button class="button button--ink" type="submit">Save correction</button>
+          <button class="button button--ink" type="submit">Save adjustment</button>
         </div>
       </form>
     </dialog>"""
@@ -322,6 +384,7 @@ def message_page(
     message: dict[str, object],
     summary: dict[str, object],
     csrf_token: str,
+    destinations: list[str],
     dry_run: bool,
     notice: str = "",
     error: str = "",
@@ -362,7 +425,7 @@ def message_page(
         <button class="button button--teach js-teach" type="button"
           data-message-id="{message_id}" data-subject="{_h(message.get('subject'))}"
           data-category="{_h(message.get('category'))}"
-          data-destination="{_h(message.get('destination'))}">Correct / teach</button>
+          data-destination="{_h(message.get('destination'))}">Adjust / teach</button>
       </div>
     </header>
     <div class="evidence-grid">
@@ -385,7 +448,7 @@ def message_page(
       <aside><div class="section-head"><p class="eyebrow">Conversation memory</p><h2>Related mail</h2></div>
         <ul class="thread-list">{thread}</ul></aside>
     </div>
-    {_teach_dialog(csrf_token)}
+    {_teach_dialog(csrf_token, destinations)}
     """
     return layout(
         title=str(message.get("subject") or "Message"),
@@ -407,6 +470,8 @@ def _decision_item(item: dict[str, object]) -> str:
 def rules_page(
     *,
     rules: list[dict[str, object]],
+    category_routes: list[dict[str, object]],
+    destinations: list[str],
     summary: dict[str, object],
     csrf_token: str,
     dry_run: bool,
@@ -416,11 +481,34 @@ def rules_page(
     rows = "".join(_rule_row(rule, csrf_token) for rule in rules)
     if not rows:
         rows = '<div class="empty-rule">No owner rules yet. Corrections can create them automatically.</div>'
+    route_rows = "".join(
+        f'<li>{_category_badge(route.get("category"))}<strong>{_h(route.get("destination"))}</strong></li>'
+        for route in category_routes
+    ) or '<li class="muted">No category defaults taught yet.</li>'
+    route_destinations = {
+        str(route.get("category")): str(route.get("destination"))
+        for route in category_routes
+    }
+    route_category = Category.MARKETING
+    route_destination = route_destinations.get(
+        route_category.value,
+        CATEGORY_DESTINATIONS[route_category],
+    )
     body = f"""
     <header class="page-head">
-      <div><p class="eyebrow">Deterministic owner memory</p><h1>Your rules outrank the model.</h1>
-      <p class="lede">Keep them narrow. A precise support rule should beat a broad seller-domain marketing rule.</p></div>
+      <div><p class="eyebrow">Owner memory</p><h1>Routing lessons.</h1>
+      <p class="lede">Category destinations handle where mail goes. Narrow rules handle exceptions.</p></div>
     </header>
+    <section class="route-memory">
+      <div><p class="eyebrow">Default destination</p><h2>Route a category consistently.</h2>
+        <ul class="route-memory-list">{route_rows}</ul></div>
+      <form method="post" action="/routes/category" class="route-memory-form">
+        {_csrf(csrf_token)}
+        <label>Category<select name="category">{_category_options(route_category.value)}</select></label>
+        {_destination_field(destinations, current=route_destination, label='Destination', select_id='category-route-destination')}
+        <button class="button button--ink" type="submit">Save default</button>
+      </form>
+    </section>
     <div class="rules-layout">
       <section class="rule-stack"><div class="section-head"><p class="eyebrow">Priority order</p>
         <h2>{len(rules)} routing rules</h2></div>{rows}</section>
@@ -437,7 +525,7 @@ def rules_page(
           <label>Regular expression<input name="pattern" maxlength="500" required placeholder="ticket|case|support"></label>
           <div class="form-grid">
             <label>Category<select name="category">{_category_options('personal')}</select></label>
-            <label>Destination<input name="destination" maxlength="255" required value="Inbox"></label>
+            {_destination_field(destinations, current='Inbox', label='Destination', select_id='rule-destination')}
           </div>
           <label>Priority <span class="hint">lower runs first</span><input type="number" name="priority" value="100" min="-10000" max="10000"></label>
           <button class="button button--ink" type="submit">Create owner rule</button>

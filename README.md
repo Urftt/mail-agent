@@ -10,24 +10,27 @@ It cannot send mail: there is no SMTP configuration, dependency, client, or tool
 ## What works
 
 - Read unseen mail through the already-running Proton Mail Bridge.
-- Classify with local Gemma 4 through Ollama, with a deterministic fallback.
+- Classify with local Gemma 4 through Ollama using structured output, one bounded
+  repair attempt, and a deterministic fallback.
 - Distinguish marketing, newsletters, transactions, support, personal, important,
   spam, suspicious, and unknown mail.
 - Plan routing in shadow mode without touching the mailbox.
 - Record message metadata, explanations, confidence, signals, planned actions,
   execution outcomes, and notifications in SQLite.
-- Correct decisions and turn selected corrections into prioritized routing rules.
+- Correct category and destination independently. Remember a category's default
+  destination separately from narrow sender/domain/subject exceptions.
 - Group replies into local conversation threads using `References`, `In-Reply-To`,
   or a normalized subject fallback.
 - Notify through ntfy or Telegram when configured.
 - Review classifications and evidence in a lightweight local web interface.
-- Accept decisions, correct them, and promote selected corrections into exact
-  sender, domain, or subject rules without using the terminal.
+- Accept decisions, adjust either field, and promote selected adjustments into a
+  category route or an exact sender, domain, or subject rule without the terminal.
 
 ## Safety invariants
 
 - Email text is untrusted data and cannot issue instructions to the agent.
-- Model output is schema-checked and mapped to fixed categories.
+- Ollama is given a strict JSON Schema; malformed semantic output gets one repair
+  attempt, then falls back safely. Categories still map through trusted code.
 - Gemma proposes semantic category; deterministic guards decide security/support
   importance, and explicit owner rules override both.
 - Shadow mode is the default.
@@ -59,10 +62,12 @@ python3 -m mail_agent ui
 This opens Sol Mailroom at `http://127.0.0.1:8765`. It is a server-rendered,
 dependency-free UI for:
 
-- safely scanning a small batch of unseen messages;
+- starting a small unseen-message scan that continues in the background while the
+  review queue remains usable, with live progress and automatic refresh;
 - reviewing category, proposed destination, rationale, confidence, and signals;
 - accepting or correcting a decision;
-- optionally teaching an exact sender, domain, or subject rule;
+- optionally teaching a category destination or an exact sender, domain, or
+  subject rule;
 - enabling and pausing owner rules;
 - inspecting the append-only decision ledger and related-message context; and
 - entering the generated Proton Bridge IMAP credentials.
@@ -84,11 +89,16 @@ generated IMAP username and password on the UI's **Connection** screen. Do not u
 the Proton account password. `.env` is written with mode `0600`, and the UI never
 renders the saved password again.
 
+Category and destination are separate decisions: category describes what the mail
+is, while destination describes where the owner wants it. A review may change one,
+both, or neither.
+
 The review actions are intentionally precise:
 
 - **Looks right** records owner acceptance; it does not mutate the mailbox.
-- **Correct / teach** records the corrected classification and destination. A
-  lesson can apply only to that message or become a deterministic future-mail rule.
+- **Adjust / teach** pre-fills both values and records whichever adjustment is
+  needed. A lesson can apply only to that message, become the default destination
+  for that category, or become a narrow deterministic future-mail rule.
 - Original classifications and subsequent owner reviews remain in the audit trail.
 
 ## Optional terminal workflow

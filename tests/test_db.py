@@ -129,6 +129,26 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(rules[0]["category"], "support")
         self.assertEqual(rules[0]["destination"], "Support")
 
+    def test_category_routes_are_upserted_and_appear_as_destination_choices(self) -> None:
+        message_id = self.database.save_message(mail(), classification())
+        self.database.add_feedback(
+            message_id=message_id,
+            correct_category=Category.PERSONAL,
+            correct_destination="Socials",
+        )
+
+        self.database.set_category_route(Category.MARKETING, "Marketing")
+        self.database.set_category_route(Category.MARKETING, "Socials")
+
+        routes = self.database.load_category_routes()
+        destinations = self.database.destination_choices()
+        summary = self.database.dashboard_summary()
+
+        self.assertEqual(routes, {Category.MARKETING: "Socials"})
+        self.assertIn("Inbox", destinations)
+        self.assertIn("Socials", destinations)
+        self.assertEqual(summary["category_routes"], 1)
+
     def test_thread_history_groups_related_messages(self) -> None:
         self.database.save_message(mail("1", thread_key="same"), classification())
         self.database.save_message(mail("2", thread_key="same"), classification())

@@ -19,13 +19,52 @@
   const destination = document.querySelector("#teach-destination");
   let activeCardIndex = -1;
 
+  const syncDestinationField = (select, focusCustom = false) => {
+    if (!select) return;
+    const field = select.closest(".destination-field");
+    const custom = field?.querySelector("[data-custom-destination]");
+    if (!custom) return;
+    const usesCustom = select.value === "__custom__";
+    custom.hidden = !usesCustom;
+    custom.disabled = !usesCustom;
+    custom.required = usesCustom;
+    if (usesCustom && focusCustom) custom.focus();
+  };
+
+  const setDestination = (select, value) => {
+    if (!select) return;
+    const desired = value || "Inbox";
+    const known = Array.from(select.options).some(
+      (option) => option.value === desired && option.value !== "__custom__",
+    );
+    const custom = select
+      .closest(".destination-field")
+      ?.querySelector("[data-custom-destination]");
+    if (known) {
+      select.value = desired;
+      if (custom) custom.value = "";
+    } else {
+      select.value = "__custom__";
+      if (custom) custom.value = desired;
+    }
+    syncDestinationField(select);
+  };
+
+  document.querySelectorAll("[data-destination-select]").forEach((select) => {
+    syncDestinationField(select);
+    select.addEventListener("change", () => syncDestinationField(select, true));
+  });
+
   const openTeacher = (button) => {
     if (!dialog) return;
     document.querySelector("#teach-message-id").value = button.dataset.messageId || "";
     document.querySelector("#teach-subject").textContent = button.dataset.subject || "(no subject)";
     document.querySelector("#teach-return-to").value = window.location.pathname + window.location.search;
     category.value = button.dataset.category || "unknown";
-    destination.value = button.dataset.destination || destinations[category.value] || "Inbox";
+    setDestination(
+      destination,
+      button.dataset.destination || destinations[category.value] || "Inbox",
+    );
     dialog.showModal();
     category.focus();
   };
@@ -43,18 +82,62 @@
   });
 
   category?.addEventListener("change", () => {
-    destination.value = destinations[category.value] || "Inbox";
+    setDestination(destination, destinations[category.value] || "Inbox");
   });
 
-  document.querySelectorAll(".js-busy-form").forEach((form) => {
-    form.addEventListener("submit", () => {
-      const button = form.querySelector("button[type='submit']");
-      if (!button) return;
-      button.disabled = true;
-      button.classList.add("is-busy");
-      button.textContent = button.dataset.busyLabel || "Working…";
-    });
-  });
+  const scanStatus = document.querySelector("[data-scan-status]");
+  const scanCopy = scanStatus?.querySelector("[data-scan-copy]");
+  const scanButton = document.querySelector(".scan-form button[type='submit']");
+
+  const renderScanStatus = (status) => {
+    if (!scanStatus || !scanCopy) return;
+    const state = status.state || "idle";
+    const processed = Number(status.processed || 0);
+    const total = Number(status.total || 0);
+    scanStatus.dataset.state = state;
+    scanStatus.className = `scan-status scan-status--${state}`;
+
+    if (state === "running") {
+      scanCopy.textContent = total
+        ? `Gemma reviewed ${processed} of ${total}. Keep reviewing while it works.`
+        : "Checking for unseen mail. Keep reviewing while it works.";
+      if (scanButton) {
+        scanButton.disabled = true;
+        scanButton.textContent = "Gemma is working…";
+      }
+    } else if (state === "completed") {
+      const count = Number(status.count || 0);
+      scanCopy.textContent = `Scan complete. Added ${count} message${count === 1 ? "" : "s"}. Refreshing the queue…`;
+    } else if (state === "error") {
+      scanCopy.textContent = status.error || "The scan failed.";
+      if (scanButton) {
+        scanButton.disabled = false;
+        scanButton.textContent = "Try again";
+      }
+    }
+  };
+
+  const pollScan = async () => {
+    if (!scanStatus || scanStatus.dataset.state !== "running") return;
+    try {
+      const response = await fetch("/api/scan-status", {
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const status = await response.json();
+      renderScanStatus(status);
+      if (status.state === "completed") {
+        window.setTimeout(() => window.location.reload(), 500);
+        return;
+      }
+    } catch (_error) {
+      if (scanCopy) scanCopy.textContent = "Scan is still running; reconnecting to progress…";
+    }
+    if (scanStatus.dataset.state === "running") window.setTimeout(pollScan, 1000);
+  };
+
+  if (scanStatus?.dataset.state === "running") pollScan();
 
   const cards = Array.from(document.querySelectorAll("[data-review-card]"));
   const focusCard = (nextIndex) => {

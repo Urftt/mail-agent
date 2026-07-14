@@ -214,6 +214,30 @@ class FallbackClassifier:
             )
 
 
+class CategoryRouteClassifier:
+    """Apply owner category-to-folder memory without overriding precise rules."""
+
+    def __init__(
+        self,
+        classifier: Classifier,
+        routes: dict[Category, str],
+    ) -> None:
+        self.classifier = classifier
+        self.routes = dict(routes)
+
+    def classify(self, message: MailMessage) -> Classification:
+        result = self.classifier.classify(message)
+        destination = self.routes.get(result.category)
+        if not destination or destination == result.destination or result.source == "user-rule":
+            return result
+        return replace(
+            result,
+            destination=destination,
+            signals=(*result.signals, f"category-route:{result.category.value}"),
+            source=f"{result.source}+category-route",
+        )
+
+
 class GuardedHybridClassifier:
     """Use a model for semantics while retaining deterministic safety authority.
 
