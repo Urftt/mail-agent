@@ -87,7 +87,7 @@ class Settings:
     ollama_timeout_seconds: float
     dry_run: bool
     allowed_destinations: frozenset[str]
-    important_threshold: float
+    attention_threshold: float
     route_threshold: float
     trash_spam: bool
     trash_destination: str
@@ -120,7 +120,10 @@ class Settings:
             ollama_timeout_seconds=_float("MAIL_AGENT_OLLAMA_TIMEOUT_SECONDS", 90.0),
             dry_run=_bool("MAIL_AGENT_DRY_RUN", True),
             allowed_destinations=destinations,
-            important_threshold=_float("MAIL_AGENT_IMPORTANT_THRESHOLD", 0.78),
+            attention_threshold=_float(
+                "MAIL_AGENT_ATTENTION_THRESHOLD",
+                _float("MAIL_AGENT_IMPORTANT_THRESHOLD", 0.78),
+            ),
             route_threshold=_float("MAIL_AGENT_ROUTE_THRESHOLD", 0.85),
             trash_spam=_bool("MAIL_AGENT_TRASH_SPAM", False),
             trash_destination=os.getenv("MAIL_AGENT_TRASH_DESTINATION", "Trash"),
@@ -139,8 +142,8 @@ class Settings:
             raise ValueError("MAIL_AGENT_CLASSIFIER must be heuristic or ollama")
         if self.notification_mode not in {"none", "ntfy", "telegram"}:
             raise ValueError("MAIL_AGENT_NOTIFICATION_MODE must be none, ntfy, or telegram")
-        if not 0.0 <= self.important_threshold <= 1.0:
-            raise ValueError("MAIL_AGENT_IMPORTANT_THRESHOLD must be between 0 and 1")
+        if not 0.0 <= self.attention_threshold <= 1.0:
+            raise ValueError("MAIL_AGENT_ATTENTION_THRESHOLD must be between 0 and 1")
         if not 0.0 <= self.route_threshold <= 1.0:
             raise ValueError("MAIL_AGENT_ROUTE_THRESHOLD must be between 0 and 1")
         if self.max_message_bytes < 16_384:
@@ -191,7 +194,7 @@ def write_env_file(
         "MAIL_AGENT_ALLOWED_DESTINATIONS": ",".join(
             sorted(settings.allowed_destinations)
         ),
-        "MAIL_AGENT_IMPORTANT_THRESHOLD": str(settings.important_threshold),
+        "MAIL_AGENT_ATTENTION_THRESHOLD": str(settings.attention_threshold),
         "MAIL_AGENT_ROUTE_THRESHOLD": str(settings.route_threshold),
         "MAIL_AGENT_TRASH_SPAM": str(settings.trash_spam).lower(),
         "MAIL_AGENT_TRASH_DESTINATION": settings.trash_destination,

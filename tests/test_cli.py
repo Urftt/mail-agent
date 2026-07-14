@@ -26,7 +26,8 @@ class CLITests(unittest.TestCase):
         output = json.loads(stdout.getvalue())
         self.assertEqual(exit_code, 0)
         self.assertEqual(len(output), 3)
-        self.assertEqual(output[0]["category"], "marketing")
+        self.assertEqual(output[0]["destination"], "Promotions")
+        self.assertEqual(output[0]["attention"], "quiet")
         self.assertTrue(all(item["route_status"] in {"simulated", "skipped"} for item in output))
 
     def test_execute_requires_second_environment_gate(self) -> None:
@@ -73,10 +74,10 @@ class CLITests(unittest.TestCase):
                         "sender_domain",
                         "--pattern",
                         r"^seller\.example$",
-                        "--category",
-                        "marketing",
                         "--destination",
-                        "Marketing",
+                        "Promotions",
+                        "--attention",
+                        "quiet",
                     ]
                 )
             stdout = io.StringIO()
@@ -103,6 +104,8 @@ class CLITests(unittest.TestCase):
                     "(",
                     "--destination",
                     "Inbox",
+                    "--attention",
+                    "radar",
                 ]
             )
 

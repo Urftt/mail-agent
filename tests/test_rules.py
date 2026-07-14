@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from mail_agent.models import Category, Classification, MailMessage
+from mail_agent.models import (
+    AttentionPolicy,
+    Classification,
+    CleanupAction,
+    MailMessage,
+)
 from mail_agent.rules import RoutingRule, RuleEngine
 
 
@@ -39,29 +44,32 @@ class RoutingRuleTests(unittest.TestCase):
                 name="bad-destination",
                 field="subject",
                 pattern="sale",
-                destination="Marketing\r\nInjected",
+                destination="Promotions\r\nInjected",
             )
 
-    def test_marketing_correction_clears_stale_importance(self) -> None:
+    def test_owner_rule_replaces_the_complete_handling_outcome(self) -> None:
         base = Classification(
-            category=Category.IMPORTANT,
-            confidence=0.9,
-            rationale="Model called it important.",
             destination="Inbox",
-            important=True,
+            attention=AttentionPolicy.RADAR,
+            cleanup=CleanupAction.KEEP,
+            confidence=0.9,
+            rationale="Model kept it on the radar.",
         )
         rule = RoutingRule(
-            name="shop-marketing",
+            name="shop-promotions",
             field="sender_domain",
             pattern=r"^shop\.example$",
-            category=Category.MARKETING,
-            destination="Marketing",
+            destination="Promotions",
+            attention=AttentionPolicy.QUIET,
+            cleanup=CleanupAction.UNSUBSCRIBE,
         )
 
         result = RuleEngine([rule]).apply(mail(), base)
 
-        self.assertEqual(result.category, Category.MARKETING)
-        self.assertFalse(result.important)
+        self.assertEqual(result.destination, "Promotions")
+        self.assertIs(result.attention, AttentionPolicy.QUIET)
+        self.assertIs(result.cleanup, CleanupAction.UNSUBSCRIBE)
+        self.assertEqual(result.notification_confidence, 0.99)
         self.assertEqual(result.confidence, 0.99)
 
 

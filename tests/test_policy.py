@@ -2,27 +2,27 @@ from __future__ import annotations
 
 import unittest
 
-from mail_agent.models import Category, Classification
+from mail_agent.models import AttentionPolicy, Classification, CleanupAction
 from mail_agent.policy import DecisionPolicy, PolicyConfig
 
 
 def classification(
-    category: Category,
     destination: str,
     *,
+    attention: AttentionPolicy = AttentionPolicy.QUIET,
+    cleanup: CleanupAction = CleanupAction.KEEP,
     confidence: float = 0.9,
-    important: bool = False,
-    importance_confidence: float | None = None,
+    attention_confidence: float | None = None,
     signals: tuple[str, ...] = (),
     source: str = "test",
 ) -> Classification:
     return Classification(
-        category=category,
-        confidence=confidence,
-        rationale="Test decision.",
         destination=destination,
-        important=important,
-        importance_confidence=importance_confidence,
+        attention=attention,
+        cleanup=cleanup,
+        confidence=confidence,
+        attention_confidence=attention_confidence,
+        rationale="Test decision.",
         signals=signals,
         source=source,
     )
@@ -31,30 +31,30 @@ def classification(
 class DecisionPolicyTests(unittest.TestCase):
     def test_shadow_mode_only_proposes_move(self) -> None:
         plan = DecisionPolicy(PolicyConfig(dry_run=True)).plan(
-            classification(Category.MARKETING, "Marketing")
+            classification("Promotions")
         )
 
         self.assertEqual(plan.action, "would-move")
-        self.assertEqual(plan.destination, "Marketing")
+        self.assertEqual(plan.destination, "Promotions")
 
-    def test_inbox_classification_is_kept(self) -> None:
+    def test_inbox_outcome_is_kept(self) -> None:
         plan = DecisionPolicy(PolicyConfig(dry_run=True)).plan(
-            classification(Category.PERSONAL, "Inbox")
+            classification("Inbox", attention=AttentionPolicy.RADAR)
         )
 
         self.assertEqual(plan.action, "keep")
 
     def test_execution_blocks_non_allowlisted_destination(self) -> None:
         plan = DecisionPolicy(
-            PolicyConfig(dry_run=False, allowed_destinations=frozenset({"Support"}))
-        ).plan(classification(Category.MARKETING, "Marketing"))
+            PolicyConfig(dry_run=False, allowed_destinations=frozenset({"Records"}))
+        ).plan(classification("Promotions"))
 
         self.assertEqual(plan.action, "blocked")
 
     def test_execution_allows_exact_destination(self) -> None:
         plan = DecisionPolicy(
-            PolicyConfig(dry_run=False, allowed_destinations=frozenset({"Marketing"}))
-        ).plan(classification(Category.MARKETING, "Marketing"))
+            PolicyConfig(dry_run=False, allowed_destinations=frozenset({"Promotions"}))
+        ).plan(classification("Promotions"))
 
         self.assertEqual(plan.action, "move")
 
@@ -62,16 +62,10 @@ class DecisionPolicyTests(unittest.TestCase):
         plan = DecisionPolicy(
             PolicyConfig(
                 dry_run=False,
-                allowed_destinations=frozenset({"Marketing"}),
+                allowed_destinations=frozenset({"Promotions"}),
                 route_threshold=0.85,
             )
-        ).plan(
-            classification(
-                Category.MARKETING,
-                "Marketing",
-                confidence=0.74,
-            )
-        )
+        ).plan(classification("Promotions", confidence=0.74))
 
         self.assertEqual(plan.action, "blocked")
         self.assertIn("confidence", plan.reason)
@@ -80,15 +74,14 @@ class DecisionPolicyTests(unittest.TestCase):
         plan = DecisionPolicy(
             PolicyConfig(
                 dry_run=False,
-                allowed_destinations=frozenset({"Marketing"}),
+                allowed_destinations=frozenset({"Promotions"}),
                 route_threshold=0.1,
             )
         ).plan(
             classification(
-                Category.MARKETING,
-                "Marketing",
+                "Promotions",
                 confidence=0.99,
-                signals=("baseline-disagreement",),
+                signals=("baseline-route-disagreement",),
                 source="ollama+guards",
             )
         )
@@ -100,31 +93,31 @@ class DecisionPolicyTests(unittest.TestCase):
         plan = DecisionPolicy(
             PolicyConfig(
                 dry_run=False,
-                allowed_destinations=frozenset({"Marketing"}),
+                allowed_destinations=frozenset({"Promotions"}),
             )
         ).plan(
             classification(
-                Category.MARKETING,
-                "Marketing",
+                "Promotions",
                 confidence=0.99,
-                signals=("baseline-disagreement", "rule:owner-correction"),
+                signals=("baseline-route-disagreement", "rule:owner-correction"),
                 source="user-rule",
             )
         )
 
         self.assertEqual(plan.action, "move")
 
-    def test_spam_is_reviewed_by_default(self) -> None:
+    def test_delete_proposal_stays_in_junk_review_by_default(self) -> None:
         plan = DecisionPolicy(
             PolicyConfig(
                 dry_run=False,
-                allowed_destinations=frozenset({"Spam Review", "Trash"}),
+                allowed_destinations=frozenset({"Junk Review", "Trash"}),
                 trash_spam=False,
             )
-        ).plan(classification(Category.SPAM, "Spam Review"))
+        ).plan(classification("Junk Review", cleanup=CleanupAction.DELETE))
 
         self.assertEqual(plan.action, "move")
-        self.assertEqual(plan.destination, "Spam Review")
+        self.assertEqual(plan.destination, "Junk Review")
+        self.assertIs(plan.cleanup, CleanupAction.DELETE)
 
     def test_trash_requires_both_setting_and_allowlist(self) -> None:
         policy = DecisionPolicy(
@@ -136,33 +129,36 @@ class DecisionPolicyTests(unittest.TestCase):
             )
         )
 
-        plan = policy.plan(classification(Category.SPAM, "Spam Review"))
+        plan = policy.plan(classification("Junk Review", cleanup=CleanupAction.DELETE))
 
         self.assertEqual(plan.action, "move")
         self.assertEqual(plan.destination, "Trash")
 
-    def test_notification_requires_importance_and_threshold(self) -> None:
-        policy = DecisionPolicy(PolicyConfig(important_threshold=0.8))
+    def test_notification_requires_attention_policy_and_threshold(self) -> None:
+        policy = DecisionPolicy(PolicyConfig(attention_threshold=0.8))
 
         low = policy.plan(
-            classification(Category.IMPORTANT, "Inbox", confidence=0.79, important=True)
+            classification("Records", attention=AttentionPolicy.ONCE, confidence=0.79)
         )
         high = policy.plan(
-            classification(Category.IMPORTANT, "Inbox", confidence=0.8, important=True)
+            classification("Records", attention=AttentionPolicy.ONCE, confidence=0.8)
+        )
+        quiet = policy.plan(
+            classification("Promotions", attention=AttentionPolicy.QUIET, confidence=1.0)
         )
 
         self.assertFalse(low.notify)
         self.assertTrue(high.notify)
+        self.assertFalse(quiet.notify)
 
-    def test_notification_uses_separate_importance_confidence(self) -> None:
-        plan = DecisionPolicy(PolicyConfig(important_threshold=0.8)).plan(
+    def test_notification_uses_separate_attention_confidence(self) -> None:
+        plan = DecisionPolicy(PolicyConfig(attention_threshold=0.8)).plan(
             classification(
-                Category.TRANSACTIONAL,
-                "Transactions",
+                "Records",
+                attention=AttentionPolicy.ONCE,
                 confidence=0.74,
-                important=True,
-                importance_confidence=0.88,
-                signals=("baseline-disagreement",),
+                attention_confidence=0.88,
+                signals=("baseline-route-disagreement",),
                 source="ollama+guards",
             )
         )

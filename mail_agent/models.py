@@ -4,29 +4,81 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 
-class Category(StrEnum):
-    IMPORTANT = "important"
-    PERSONAL = "personal"
-    TRANSACTIONAL = "transactional"
-    SUPPORT = "support"
-    NEWSLETTER = "newsletter"
-    MARKETING = "marketing"
-    SPAM = "spam"
-    SUSPICIOUS = "suspicious"
-    UNKNOWN = "unknown"
+class AttentionPolicy(StrEnum):
+    """How Sol should treat the owner's attention for a message."""
+
+    RADAR = "radar"
+    ONCE = "once"
+    DIGEST = "digest"
+    QUIET = "quiet"
+
+    @property
+    def label(self) -> str:
+        return {
+            AttentionPolicy.RADAR: "Keep on radar",
+            AttentionPolicy.ONCE: "Tell me once",
+            AttentionPolicy.DIGEST: "Digest later",
+            AttentionPolicy.QUIET: "File quietly",
+        }[self]
+
+    @property
+    def notifies_now(self) -> bool:
+        return self in {AttentionPolicy.RADAR, AttentionPolicy.ONCE}
 
 
-CATEGORY_DESTINATIONS: dict[Category, str] = {
-    Category.IMPORTANT: "Inbox",
-    Category.PERSONAL: "Inbox",
-    Category.TRANSACTIONAL: "Transactions",
-    Category.SUPPORT: "Support",
-    Category.NEWSLETTER: "Newsletters",
-    Category.MARKETING: "Marketing",
-    Category.SPAM: "Spam Review",
-    Category.SUSPICIOUS: "Security Review",
-    Category.UNKNOWN: "Inbox",
+class CleanupAction(StrEnum):
+    """A proposed retention action; destructive actions remain review-only."""
+
+    KEEP = "keep"
+    UNSUBSCRIBE = "unsubscribe"
+    DELETE = "delete"
+
+    @property
+    def label(self) -> str:
+        return {
+            CleanupAction.KEEP: "Keep",
+            CleanupAction.UNSUBSCRIBE: "Unsubscribe",
+            CleanupAction.DELETE: "Delete",
+        }[self]
+
+
+DEFAULT_DESTINATIONS: tuple[str, ...] = (
+    "Inbox",
+    "Read Later",
+    "Records",
+    "Social",
+    "Promotions",
+    "Junk Review",
+)
+
+
+DESTINATION_ATTENTION_DEFAULTS: dict[str, AttentionPolicy] = {
+    "Inbox": AttentionPolicy.RADAR,
+    "Read Later": AttentionPolicy.DIGEST,
+    "Records": AttentionPolicy.ONCE,
+    "Social": AttentionPolicy.QUIET,
+    "Promotions": AttentionPolicy.QUIET,
+    "Junk Review": AttentionPolicy.QUIET,
 }
+
+
+# Used once when opening databases created before the attention model. The
+# append-only decision ledger is deliberately not rewritten.
+LEGACY_DESTINATION_MAP: dict[str, str] = {
+    "Transactions": "Records",
+    "Support": "Inbox",
+    "Newsletters": "Read Later",
+    "Newsletter": "Read Later",
+    "Marketing": "Promotions",
+    "Socials": "Social",
+    "Spam Review": "Junk Review",
+    "Security Review": "Junk Review",
+    "Important": "Inbox",
+}
+
+
+def default_attention_for(destination: str) -> AttentionPolicy:
+    return DESTINATION_ATTENTION_DEFAULTS.get(destination, AttentionPolicy.QUIET)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,33 +112,34 @@ class MailMessage:
 
 @dataclass(frozen=True, slots=True)
 class Classification:
-    category: Category
+    destination: str
+    attention: AttentionPolicy
+    cleanup: CleanupAction
     confidence: float
     rationale: str
-    destination: str
-    important: bool = False
-    importance_confidence: float | None = None
+    notification_summary: str = ""
+    attention_confidence: float | None = None
     signals: tuple[str, ...] = ()
     source: str = "heuristic"
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
-        if self.importance_confidence is not None and not (
-            0.0 <= self.importance_confidence <= 1.0
+        if self.attention_confidence is not None and not (
+            0.0 <= self.attention_confidence <= 1.0
         ):
-            raise ValueError("importance confidence must be between 0 and 1")
+            raise ValueError("attention confidence must be between 0 and 1")
         if not self.destination.strip():
             raise ValueError("destination must not be empty")
 
     @property
     def notification_confidence(self) -> float:
-        """Confidence in importance, independent of semantic route confidence."""
+        """Confidence in the attention policy, independent of route confidence."""
 
         return (
             self.confidence
-            if self.importance_confidence is None
-            else self.importance_confidence
+            if self.attention_confidence is None
+            else self.attention_confidence
         )
 
 
@@ -95,6 +148,7 @@ class RoutingPlan:
     action: str
     destination: str | None
     notify: bool
+    cleanup: CleanupAction
     reason: str
 
 

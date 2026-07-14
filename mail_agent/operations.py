@@ -6,7 +6,6 @@ from pathlib import Path
 
 from mail_agent.bridge import ProtonBridgeClient
 from mail_agent.classifier import (
-    CategoryRouteClassifier,
     GuardedHybridClassifier,
     HeuristicClassifier,
 )
@@ -32,7 +31,6 @@ def build_classifier(
     override: str | None = None,
 ):
     rules = database.load_rules()
-    category_routes = database.load_category_routes()
     name = override or settings.classifier
     if name == "heuristic":
         classifier = HeuristicClassifier(rules)
@@ -48,7 +46,7 @@ def build_classifier(
         )
     else:
         raise ValueError(f"unsupported classifier: {name}")
-    return CategoryRouteClassifier(classifier, category_routes)
+    return classifier
 
 
 def build_policy(settings: Settings, *, execute_requested: bool) -> DecisionPolicy:
@@ -61,7 +59,7 @@ def build_policy(settings: Settings, *, execute_requested: bool) -> DecisionPoli
         PolicyConfig(
             dry_run=not execute_requested,
             allowed_destinations=settings.allowed_destinations,
-            important_threshold=settings.important_threshold,
+            attention_threshold=settings.attention_threshold,
             route_threshold=settings.route_threshold,
             trash_spam=settings.trash_spam,
             trash_destination=settings.trash_destination,

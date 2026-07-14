@@ -4,7 +4,7 @@ from typing import Protocol
 
 from mail_agent.classifier import Classifier
 from mail_agent.db import Database
-from mail_agent.models import MailMessage, ProcessResult
+from mail_agent.models import CleanupAction, MailMessage, ProcessResult
 from mail_agent.notifications import NoopNotifier, Notifier
 from mail_agent.policy import DecisionPolicy
 
@@ -42,10 +42,11 @@ class MailTriageService:
             destination=classification.destination,
             reason=classification.rationale,
             metadata={
-                "category": classification.category.value,
                 "confidence": classification.confidence,
-                "important": classification.important,
-                "importance_confidence": classification.notification_confidence,
+                "attention": classification.attention.value,
+                "attention_confidence": classification.notification_confidence,
+                "cleanup": classification.cleanup.value,
+                "notification_summary": classification.notification_summary,
                 "signals": classification.signals,
                 "source": classification.source,
             },
@@ -94,13 +95,27 @@ class MailTriageService:
                 reason=route_reason,
             )
 
+        if plan.cleanup is not CleanupAction.KEEP:
+            cleanup_reason = (
+                "Owner confirmation is required; Sol did not call an unsubscribe endpoint."
+                if plan.cleanup is CleanupAction.UNSUBSCRIBE
+                else "Deletion is only proposed; no message was removed."
+            )
+            self.database.record_decision(
+                message_id=database_message_id,
+                action=plan.cleanup.value,
+                status="proposed",
+                destination=None,
+                reason=cleanup_reason,
+            )
+
         if plan.notify:
             notification_decision_id = self.database.record_decision(
                 message_id=database_message_id,
                 action="notify",
                 status="pending",
                 destination=self.notifier.name,
-                reason="Important-mail notification pending delivery.",
+                reason=f"{classification.attention.label} notification pending delivery.",
             )
             if self.notifier.name == "none":
                 notification_status = "disabled"
@@ -110,13 +125,15 @@ class MailTriageService:
             else:
                 try:
                     self.notifier.notify(
-                        title=f"Important mail: {message.subject or '(no subject)'}",
+                        title=(
+                            "Sol · Keep on radar"
+                            if classification.attention.value == "radar"
+                            else "Sol · Tell me once"
+                        ),
                         body=(
+                            f"{classification.notification_summary or message.subject or '(no subject)'}\n"
                             f"From: {message.sender_name or message.sender_email}\n"
-                            f"Category: {classification.category.value} "
-                            f"({classification.notification_confidence:.0%} "
-                            "importance confidence)\n"
-                            "Open the local audit trail for the explanation."
+                            f"Filed in {classification.destination}."
                         ),
                     )
                 except Exception as exc:
@@ -124,7 +141,7 @@ class MailTriageService:
                     notification_reason = f"Notification failed: {type(exc).__name__}."
                 else:
                     notification_status = "sent"
-                    notification_reason = "Important-mail notification sent."
+                    notification_reason = f"{classification.attention.label} notification sent."
             self.database.update_decision(
                 notification_decision_id,
                 status=notification_status,

@@ -16,7 +16,12 @@ from unittest.mock import patch
 
 from mail_agent.config import Settings
 from mail_agent.db import Database
-from mail_agent.models import Category, Classification, MailMessage
+from mail_agent.models import (
+    AttentionPolicy,
+    Classification,
+    CleanupAction,
+    MailMessage,
+)
 from mail_agent.web import WebApplication, create_server
 
 
@@ -25,7 +30,7 @@ def settings() -> Settings:
         return Settings.from_env(env_file=Path("/definitely/missing/.env"))
 
 
-def message(uid: str = "1") -> MailMessage:
+def message(uid: str = "1", *, headers: dict[str, str] | None = None) -> MailMessage:
     return MailMessage(
         uid=uid,
         mailbox="INBOX",
@@ -38,21 +43,22 @@ def message(uid: str = "1") -> MailMessage:
         received_at="2026-07-14T08:00:00+00:00",
         body_text="Preview with <b>untrusted markup</b>.",
         body_hash=f"hash-{uid}",
-        headers={"from": "person@shop.example"},
+        headers=headers or {"from": "person@shop.example"},
     )
 
 
-def seed(path: str) -> int:
+def seed(path: str, *, mail: MailMessage | None = None) -> int:
     classification = Classification(
-        category=Category.PERSONAL,
+        destination="Inbox",
+        attention=AttentionPolicy.RADAR,
+        cleanup=CleanupAction.KEEP,
         confidence=0.72,
         rationale="Looks like direct human mail.",
-        destination="Inbox",
-        important=False,
+        notification_summary="A direct message needs attention.",
         source="test",
     )
     with Database(path) as database:
-        message_id = database.save_message(message(), classification)
+        message_id = database.save_message(mail or message(), classification)
         database.record_decision(
             message_id=message_id,
             action="classify",
@@ -60,8 +66,9 @@ def seed(path: str) -> int:
             destination="Inbox",
             reason=classification.rationale,
             metadata={
-                "important": False,
-                "importance_confidence": 0.72,
+                "attention": "radar",
+                "attention_confidence": 0.72,
+                "cleanup": "keep",
                 "signals": ["sender:human-looking"],
             },
         )
@@ -96,7 +103,7 @@ class WebApplicationTests(unittest.TestCase):
         self.assertIn("&lt;b&gt;untrusted markup&lt;/b&gt;", html)
         self.assertIn('value="known-token"', html)
 
-    def test_accept_marks_message_reviewed_without_changing_classification(self) -> None:
+    def test_accept_marks_message_reviewed_without_changing_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "mail.sqlite3")
             message_id = seed(db_path)
@@ -108,9 +115,10 @@ class WebApplicationTests(unittest.TestCase):
                 reviewed = database.list_messages_for_review(review_state="reviewed")
 
         self.assertEqual(reviewed[0]["review_status"], "accepted")
-        self.assertEqual(reviewed[0]["category"], "personal")
+        self.assertEqual(reviewed[0]["destination"], "Inbox")
+        self.assertEqual(reviewed[0]["attention"], "radar")
         self.assertIn("Owner review · accepted", html)
-        self.assertNotIn("Accept classification", html)
+        self.assertNotIn("Accept outcome", html)
 
     def test_correction_can_create_exact_domain_lesson(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -121,10 +129,11 @@ class WebApplicationTests(unittest.TestCase):
             corrected_id, learned = app.correct(
                 {
                     "message_id": str(message_id),
-                    "category": "support",
-                    "destination": "Support",
+                    "destination": "Inbox",
+                    "attention": "radar",
+                    "cleanup": "keep",
                     "learn_scope": "sender_domain",
-                    "note": "Seller support, not seller marketing.",
+                    "note": "Keep support replies on the radar.",
                 }
             )
             with Database(db_path) as database:
@@ -133,12 +142,46 @@ class WebApplicationTests(unittest.TestCase):
 
         self.assertEqual(corrected_id, message_id)
         self.assertTrue(learned)
-        self.assertEqual(context["category"], "support")
-        self.assertEqual(context["feedback"][0]["note"], "Seller support, not seller marketing.")
+        self.assertEqual(context["attention"], "radar")
+        self.assertEqual(context["feedback"][0]["note"], "Keep support replies on the radar.")
         self.assertEqual(rules[0]["field"], "sender_domain")
         self.assertEqual(rules[0]["pattern"], r"^shop\.example$")
 
-    def test_destination_only_correction_can_teach_category_route(self) -> None:
+    def test_correction_can_learn_an_exact_list_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = str(Path(directory) / "mail.sqlite3")
+            message_id = seed(
+                db_path,
+                mail=message(
+                    headers={
+                        "from": "person@shop.example",
+                        "list-id": "Shop offers <offers.shop.example>",
+                    }
+                ),
+            )
+            app = WebApplication(settings=settings(), database_path=db_path)
+
+            _, learned = app.correct(
+                {
+                    "message_id": str(message_id),
+                    "destination": "Promotions",
+                    "attention": "quiet",
+                    "cleanup": "unsubscribe",
+                    "learn_scope": "list_id",
+                    "note": "This mailing list is always promotional.",
+                }
+            )
+            with Database(db_path) as database:
+                rules = database.list_rules()
+
+        self.assertTrue(learned)
+        self.assertEqual(rules[0]["field"], "header:list-id")
+        self.assertEqual(
+            rules[0]["pattern"], r"^Shop\ offers\ <offers\.shop\.example>$"
+        )
+        self.assertEqual(rules[0]["cleanup_action"], "unsubscribe")
+
+    def test_review_uses_one_outcome_without_a_category_field(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "mail.sqlite3")
             message_id = seed(db_path)
@@ -147,23 +190,25 @@ class WebApplicationTests(unittest.TestCase):
             corrected_id, learned = app.correct(
                 {
                     "message_id": str(message_id),
-                    "category": "personal",
-                    "destination": "__custom__",
-                    "custom_destination": "Socials",
-                    "learn_scope": "category",
-                    "note": "The category was right; only the destination changed.",
+                    "destination": "Social",
+                    "attention": "quiet",
+                    "cleanup": "keep",
+                    "learn_scope": "none",
+                    "note": "File this silently.",
                 }
             )
             with Database(db_path) as database:
-                routes = database.load_category_routes()
+                context = database.message_context(message_id)
             html = app.review({"state": "all"})
 
         self.assertEqual(corrected_id, message_id)
-        self.assertTrue(learned)
-        self.assertEqual(routes, {Category.PERSONAL: "Socials"})
+        self.assertFalse(learned)
+        self.assertEqual(context["destination"], "Social")
+        self.assertEqual(context["attention"], "quiet")
         self.assertIn('<select name="destination"', html)
-        self.assertIn('<option value="Socials">Socials</option>', html)
-        self.assertIn("Leave either one unchanged", html)
+        self.assertIn('<select name="attention"', html)
+        self.assertNotIn('name="category"', html)
+        self.assertIn("Choose the outcome", html)
 
     def test_latest_lesson_for_same_domain_supersedes_earlier_rule(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -179,23 +224,26 @@ class WebApplicationTests(unittest.TestCase):
             app.correct(
                 {
                     **shared,
-                    "category": "marketing",
-                    "destination": "Marketing",
+                    "destination": "Promotions",
+                    "attention": "quiet",
+                    "cleanup": "unsubscribe",
                 }
             )
             app.correct(
                 {
                     **shared,
-                    "category": "support",
-                    "destination": "Support",
+                    "destination": "Inbox",
+                    "attention": "radar",
+                    "cleanup": "keep",
                 }
             )
             with Database(db_path) as database:
                 rules = database.list_rules()
 
         self.assertEqual(len(rules), 1)
-        self.assertEqual(rules[0]["category"], "support")
-        self.assertEqual(rules[0]["destination"], "Support")
+        self.assertEqual(rules[0]["destination"], "Inbox")
+        self.assertEqual(rules[0]["attention_policy"], "radar")
+        self.assertEqual(rules[0]["cleanup_action"], "keep")
 
     def test_setup_writes_owner_only_env_and_never_renders_password(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -15,7 +15,7 @@ from urllib.request import urlopen
 from mail_agent.config import Settings, write_env_file
 from mail_agent.db import Database
 from mail_agent.evaluation import evaluate_classifier
-from mail_agent.models import Category, ProcessResult
+from mail_agent.models import AttentionPolicy, CleanupAction, ProcessResult
 from mail_agent.operations import build_bridge, build_classifier, scan_mail
 from mail_agent.parser import parse_message
 from mail_agent.policy import DecisionPolicy, PolicyConfig
@@ -43,12 +43,12 @@ def _result_dict(result: ProcessResult, *, subject: str, sender: str) -> dict[st
         "message_id": result.database_message_id,
         "sender": sender,
         "subject": subject,
-        "category": result.classification.category.value,
         "confidence": round(result.classification.confidence, 3),
-        "important": result.classification.important,
-        "importance_confidence": round(
+        "attention": result.classification.attention.value,
+        "attention_confidence": round(
             result.classification.notification_confidence, 3
         ),
+        "cleanup": result.classification.cleanup.value,
         "destination": result.classification.destination,
         "rationale": result.classification.rationale,
         "classifier": result.classification.source,
@@ -225,13 +225,13 @@ def command_decisions(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def command_rule_add(args: argparse.Namespace, settings: Settings) -> int:
-    category = Category(args.category) if args.category else None
     rule = RoutingRule(
         name=args.name,
         field=args.field,
         pattern=args.pattern,
-        category=category,
         destination=args.destination,
+        attention=AttentionPolicy(args.attention),
+        cleanup=CleanupAction(args.cleanup),
         priority=args.priority,
     )
     # Validate both the field and regex before persisting.
@@ -256,15 +256,17 @@ def command_rule_list(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def command_feedback(args: argparse.Namespace, settings: Settings) -> int:
-    category = Category(args.category)
+    attention = AttentionPolicy(args.attention)
+    cleanup = CleanupAction(args.cleanup)
     with _database(settings, args.db) as database:
         message = database.get_message(args.message_id)
         if message is None:
             raise ValueError(f"message {args.message_id} does not exist")
         feedback_id = database.add_feedback(
             message_id=args.message_id,
-            correct_category=category,
             correct_destination=args.destination,
+            correct_attention=attention,
+            correct_cleanup=cleanup,
             note=args.note,
         )
         rule_id: int | None = None
@@ -283,8 +285,9 @@ def command_feedback(args: argparse.Namespace, settings: Settings) -> int:
                 name=args.rule_name or f"feedback-{args.message_id}-{args.learn_from}",
                 field=args.learn_from,
                 pattern=f"^{re.escape(raw_value)}$",
-                category=category,
                 destination=args.destination,
+                attention=attention,
+                cleanup=cleanup,
                 priority=args.priority,
             )
             rule_id = database.add_rule(rule)
@@ -378,8 +381,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="sender_email, sender_domain, subject, body, or header:<name>",
     )
     rule_add.add_argument("--pattern", required=True, help="case-insensitive regular expression")
-    rule_add.add_argument("--category", choices=tuple(category.value for category in Category))
     rule_add.add_argument("--destination", required=True)
+    rule_add.add_argument(
+        "--attention",
+        required=True,
+        choices=tuple(policy.value for policy in AttentionPolicy),
+    )
+    rule_add.add_argument(
+        "--cleanup",
+        default=CleanupAction.KEEP.value,
+        choices=tuple(action.value for action in CleanupAction),
+    )
     rule_add.add_argument("--priority", type=int, default=100)
     rule_add.set_defaults(handler=command_rule_add)
     rule_list = rule_subparsers.add_parser("list")
@@ -389,12 +401,17 @@ def build_parser() -> argparse.ArgumentParser:
         "feedback", help="correct and optionally teach a decision"
     )
     feedback_parser.add_argument("message_id", type=int)
-    feedback_parser.add_argument(
-        "--category",
-        required=True,
-        choices=tuple(category.value for category in Category),
-    )
     feedback_parser.add_argument("--destination", required=True)
+    feedback_parser.add_argument(
+        "--attention",
+        required=True,
+        choices=tuple(policy.value for policy in AttentionPolicy),
+    )
+    feedback_parser.add_argument(
+        "--cleanup",
+        default=CleanupAction.KEEP.value,
+        choices=tuple(action.value for action in CleanupAction),
+    )
     feedback_parser.add_argument("--note", default="")
     feedback_parser.add_argument(
         "--learn-from", choices=("sender_email", "sender_domain", "subject")

@@ -635,10 +635,8 @@ textarea {
   margin-bottom: 0.6rem;
 }
 
-.category,
+.decision-badge,
 .review-mark,
-.correction-mark,
-.priority-mark,
 .ledger-status {
   display: inline-flex;
   align-items: center;
@@ -653,28 +651,29 @@ textarea {
   border: 1px solid currentColor;
 }
 
-.category--important,
-.category--suspicious {
-  background: rgba(255, 91, 61, 0.09);
-  color: var(--signal-dark);
-}
-
-.category--personal,
-.category--transactional,
-.category--support,
-.category--newsletter,
-.category--marketing,
-.category--spam,
-.category--unknown,
-.category--keep-category {
+.decision-badge {
   background: rgba(20, 34, 29, 0.035);
   color: var(--ink-soft);
   border-color: var(--line);
 }
 
-.correction-mark {
-  color: var(--forest-light);
-  border-style: dashed;
+.decision-badge--folder {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.decision-badge--keep-on-radar,
+.decision-badge--tell-me-once {
+  color: var(--forest);
+  background: rgba(82, 173, 128, 0.11);
+  border-color: rgba(18, 91, 65, 0.35);
+}
+
+.decision-badge--unsubscribe,
+.decision-badge--delete {
+  color: var(--signal-dark);
+  background: rgba(255, 91, 61, 0.08);
+  border-color: rgba(177, 52, 31, 0.35);
 }
 
 .review-mark {
@@ -684,19 +683,6 @@ textarea {
 
 .review-mark--waiting {
   color: var(--signal-dark);
-}
-
-.priority-mark {
-  gap: 0.35rem;
-  color: var(--signal-dark);
-  border: 0;
-}
-
-.priority-mark i {
-  width: 7px;
-  height: 7px;
-  background: currentColor;
-  border-radius: 50%;
 }
 
 .subject-link {
@@ -747,6 +733,18 @@ textarea {
 
 .mail-summary strong {
   color: var(--ink);
+}
+
+.mail-summary--outcome {
+  align-items: baseline;
+  justify-content: space-between;
+  max-width: 780px;
+  padding-top: 0.15rem;
+}
+
+.mail-summary--outcome strong {
+  font-family: var(--serif);
+  font-size: 0.9rem;
 }
 
 blockquote {
@@ -1100,6 +1098,38 @@ blockquote {
   font-size: 1rem;
 }
 
+.detail-outcome {
+  margin: 0 0 1rem;
+  padding: 0.8rem 0;
+  font-family: var(--serif);
+  font-size: 1.05rem;
+  font-weight: 700;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.notification-preview {
+  margin: 0 0 1rem;
+  padding: 0.8rem;
+  background: rgba(217, 237, 223, 0.55);
+  border-left: 3px solid var(--forest-light);
+}
+
+.notification-preview span {
+  color: var(--forest);
+  font-family: var(--mono);
+  font-size: 0.56rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.notification-preview p {
+  margin: 0.35rem 0 0;
+  font-family: var(--serif);
+  font-size: 0.9rem;
+}
+
 .judgment-card .confidence {
   margin-top: 1.2rem;
 }
@@ -1107,6 +1137,14 @@ blockquote {
 .judgment-card h2 {
   margin: 1.7rem 0 0.7rem;
   font-size: 1.2rem;
+}
+
+.rule-outcome {
+  margin: 0.55rem 0 0;
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 0.86rem;
+  font-weight: 700;
 }
 
 .signal-list {

@@ -1,22 +1,11 @@
 (() => {
   "use strict";
 
-  const destinations = {
-    important: "Inbox",
-    personal: "Inbox",
-    transactional: "Transactions",
-    support: "Support",
-    newsletter: "Newsletters",
-    marketing: "Marketing",
-    spam: "Spam Review",
-    suspicious: "Security Review",
-    unknown: "Inbox",
-  };
-
   const dialog = document.querySelector("#teach-dialog");
   const teachButtons = Array.from(document.querySelectorAll(".js-teach"));
-  const category = document.querySelector("#teach-category");
   const destination = document.querySelector("#teach-destination");
+  const attention = document.querySelector("#teach-attention");
+  const cleanup = document.querySelector("#teach-cleanup");
   let activeCardIndex = -1;
 
   const syncDestinationField = (select, focusCustom = false) => {
@@ -60,13 +49,11 @@
     document.querySelector("#teach-message-id").value = button.dataset.messageId || "";
     document.querySelector("#teach-subject").textContent = button.dataset.subject || "(no subject)";
     document.querySelector("#teach-return-to").value = window.location.pathname + window.location.search;
-    category.value = button.dataset.category || "unknown";
-    setDestination(
-      destination,
-      button.dataset.destination || destinations[category.value] || "Inbox",
-    );
+    if (attention) attention.value = button.dataset.attention || "quiet";
+    if (cleanup) cleanup.value = button.dataset.cleanup || "keep";
+    setDestination(destination, button.dataset.destination || "Inbox");
     dialog.showModal();
-    category.focus();
+    attention?.focus();
   };
 
   teachButtons.forEach((button) => {
@@ -79,10 +66,6 @@
 
   dialog?.addEventListener("click", (event) => {
     if (event.target === dialog) dialog.close();
-  });
-
-  category?.addEventListener("change", () => {
-    setDestination(destination, destinations[category.value] || "Inbox");
   });
 
   const scanStatus = document.querySelector("[data-scan-status]");

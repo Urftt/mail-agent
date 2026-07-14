@@ -3,7 +3,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Protocol
 
-from mail_agent.models import CATEGORY_DESTINATIONS, Category, Classification, MailMessage
+from mail_agent.models import (
+    AttentionPolicy,
+    Classification,
+    CleanupAction,
+    MailMessage,
+)
 from mail_agent.rules import RoutingRule, RuleEngine
 
 
@@ -16,12 +21,14 @@ def _contains_any(text: str, terms: tuple[str, ...]) -> list[str]:
     return [term for term in terms if term in lowered]
 
 
-class HeuristicClassifier:
-    """Conservative baseline and fallback classifier.
+def _notification_summary(message: MailMessage) -> str:
+    subject = " ".join((message.subject or "New message").split())[:180]
+    sender = message.sender_name or message.sender_email
+    return f"{subject} — from {sender}"[:280]
 
-    It is intentionally biased toward Inbox/review destinations. Its purpose is
-    to provide deterministic behavior and a safety fallback, not to be clever.
-    """
+
+class HeuristicClassifier:
+    """Conservative deterministic baseline and model fallback."""
 
     SPAM_TERMS = (
         "guaranteed income",
@@ -53,6 +60,7 @@ class HeuristicClassifier:
         "your request has been",
     )
     TRANSACTIONAL_TERMS = (
+        "booking confirmation",
         "order confirmation",
         "payment received",
         "payment failed",
@@ -62,6 +70,15 @@ class HeuristicClassifier:
         "delivery update",
         "password reset",
         "verification code",
+    )
+    SOCIAL_TERMS = (
+        "linkedin",
+        "facebook",
+        "nextdoor",
+        "people you may know",
+        "connection request",
+        "new follower",
+        "community update",
     )
     NEWSLETTER_TERMS = (
         "newsletter",
@@ -94,7 +111,10 @@ class HeuristicClassifier:
         self.rule_engine = RuleEngine(rules)
 
     def classify(self, message: MailMessage) -> Classification:
-        combined = f"{message.subject}\n{message.body_text[:8000]}"
+        combined = (
+            f"{message.sender_name}\n{message.sender_email}\n"
+            f"{message.subject}\n{message.body_text[:8000]}"
+        )
         auth_results = message.headers.get("authentication-results", "").casefold()
         has_list_header = bool(message.list_unsubscribe or message.headers.get("list-id"))
         spam = _contains_any(combined, self.SPAM_TERMS)
@@ -102,98 +122,129 @@ class HeuristicClassifier:
         agent_instructions = _contains_any(combined, self.AGENT_INSTRUCTION_TERMS)
         support = _contains_any(combined, self.SUPPORT_TERMS)
         transactional = _contains_any(combined, self.TRANSACTIONAL_TERMS)
+        social = _contains_any(combined, self.SOCIAL_TERMS)
         newsletter = _contains_any(combined, self.NEWSLETTER_TERMS)
         marketing = _contains_any(combined, self.MARKETING_TERMS)
         important = _contains_any(combined, self.IMPORTANT_TERMS)
         auth_failed = any(
-            result in auth_results
-            for result in ("dmarc=fail", "spf=fail", "dkim=fail")
+            result in auth_results for result in ("dmarc=fail", "spf=fail", "dkim=fail")
         )
 
         if spam:
-            category, confidence, rationale, signals = (
-                Category.SPAM,
-                0.90,
-                "Matched strong unsolicited-spam language.",
-                tuple(f"spam:{term}" for term in spam),
+            result = Classification(
+                destination="Junk Review",
+                attention=AttentionPolicy.QUIET,
+                cleanup=CleanupAction.DELETE,
+                confidence=0.90,
+                rationale="Matched strong unsolicited-spam language.",
+                signals=tuple(f"spam:{term}" for term in spam),
             )
         elif suspicious or agent_instructions or (auth_failed and important):
-            suspicious_signals = [f"suspicious:{term}" for term in suspicious]
-            suspicious_signals.extend(
-                f"agent-instruction:{term}" for term in agent_instructions
-            )
+            signals = [f"suspicious:{term}" for term in suspicious]
+            signals.extend(f"agent-instruction:{term}" for term in agent_instructions)
             if auth_failed:
-                suspicious_signals.append("auth:failed")
-            category, confidence, rationale, signals = (
-                Category.SUSPICIOUS,
-                0.88,
-                "Contains credential/payment pressure, agent-directed instructions, "
-                "or failed authentication signals.",
-                tuple(suspicious_signals),
+                signals.append("auth:failed")
+            result = Classification(
+                destination="Junk Review",
+                attention=AttentionPolicy.RADAR,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.88,
+                rationale=(
+                    "Credential/payment pressure, agent-directed instructions, or "
+                    "failed authentication require owner attention."
+                ),
+                notification_summary=_notification_summary(message),
+                signals=tuple(signals),
             )
         elif support:
-            category, confidence, rationale, signals = (
-                Category.SUPPORT,
-                0.80,
-                "Looks like an ongoing customer-support conversation.",
-                tuple(f"support:{term}" for term in support),
+            result = Classification(
+                destination="Inbox",
+                attention=AttentionPolicy.RADAR,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.80,
+                rationale="Looks like an ongoing customer-support conversation.",
+                notification_summary=_notification_summary(message),
+                signals=tuple(f"support:{term}" for term in support),
             )
         elif transactional:
-            category, confidence, rationale, signals = (
-                Category.TRANSACTIONAL,
-                0.82,
-                "Looks like an order, payment, account, or delivery transaction.",
-                tuple(f"transaction:{term}" for term in transactional),
+            needs_action = bool(important)
+            result = Classification(
+                destination="Inbox" if needs_action else "Records",
+                attention=(AttentionPolicy.RADAR if needs_action else AttentionPolicy.ONCE),
+                cleanup=CleanupAction.KEEP,
+                confidence=0.82,
+                rationale=(
+                    "A transaction needs attention."
+                    if needs_action
+                    else "A routine confirmation or receipt can be filed after one notice."
+                ),
+                notification_summary=_notification_summary(message),
+                signals=(
+                    *(f"transaction:{term}" for term in transactional),
+                    *(f"important:{term}" for term in important),
+                ),
+            )
+        elif social:
+            result = Classification(
+                destination="Social",
+                attention=AttentionPolicy.QUIET,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.78,
+                rationale="Looks like an automated social-network or community update.",
+                signals=tuple(f"social:{term}" for term in social),
             )
         elif has_list_header and newsletter:
-            category, confidence, rationale, signals = (
-                Category.NEWSLETTER,
-                0.88,
-                "List headers and editorial cadence indicate a newsletter.",
-                ("header:list", *(f"newsletter:{term}" for term in newsletter)),
+            result = Classification(
+                destination="Read Later",
+                attention=AttentionPolicy.DIGEST,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.88,
+                rationale="List headers and editorial cadence indicate read-later mail.",
+                signals=("header:list", *(f"newsletter:{term}" for term in newsletter)),
             )
         elif has_list_header or marketing:
-            marketing_signals = [f"marketing:{term}" for term in marketing]
+            signals = [f"promotion:{term}" for term in marketing]
             if has_list_header:
-                marketing_signals.insert(0, "header:list")
-            category, confidence, rationale, signals = (
-                Category.MARKETING,
-                0.78 if has_list_header else 0.72,
-                "Bulk-list or promotional signals indicate marketing.",
-                tuple(marketing_signals),
+                signals.insert(0, "header:list")
+            result = Classification(
+                destination="Promotions",
+                attention=AttentionPolicy.QUIET,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.78 if has_list_header else 0.72,
+                rationale="Bulk-list or promotional signals indicate quiet filing.",
+                signals=tuple(signals),
             )
         elif important:
-            category, confidence, rationale, signals = (
-                Category.IMPORTANT,
-                0.79,
-                "Contains time-sensitive or account-impacting language.",
-                tuple(f"important:{term}" for term in important),
+            result = Classification(
+                destination="Inbox",
+                attention=AttentionPolicy.RADAR,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.79,
+                rationale="Contains time-sensitive or account-impacting language.",
+                notification_summary=_notification_summary(message),
+                signals=tuple(f"important:{term}" for term in important),
             )
         elif not any(token in message.sender_email for token in self.AUTOMATED_SENDERS):
-            category, confidence, rationale, signals = (
-                Category.PERSONAL,
-                0.56,
-                "No bulk or automated signals; conservatively kept as personal mail.",
-                ("sender:human-looking",),
+            result = Classification(
+                destination="Inbox",
+                attention=AttentionPolicy.RADAR,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.56,
+                rationale="No bulk or automated signals; conservatively kept on the radar.",
+                notification_summary=_notification_summary(message),
+                signals=("sender:human-looking",),
             )
         else:
-            category, confidence, rationale, signals = (
-                Category.UNKNOWN,
-                0.40,
-                "Insufficient evidence for a safe classification.",
-                (),
+            result = Classification(
+                destination="Inbox",
+                attention=AttentionPolicy.RADAR,
+                cleanup=CleanupAction.KEEP,
+                confidence=0.40,
+                rationale="Insufficient evidence, so the message stays on the radar.",
+                notification_summary=_notification_summary(message),
             )
 
-        base = Classification(
-            category=category,
-            confidence=confidence,
-            rationale=rationale,
-            destination=CATEGORY_DESTINATIONS[category],
-            important=bool(important) or category in {Category.IMPORTANT, Category.SUSPICIOUS},
-            signals=signals,
-            source="heuristic",
-        )
-        return self.rule_engine.apply(message, base)
+        return self.rule_engine.apply(message, result)
 
 
 class FallbackClassifier:
@@ -214,40 +265,10 @@ class FallbackClassifier:
             )
 
 
-class CategoryRouteClassifier:
-    """Apply owner category-to-folder memory without overriding precise rules."""
-
-    def __init__(
-        self,
-        classifier: Classifier,
-        routes: dict[Category, str],
-    ) -> None:
-        self.classifier = classifier
-        self.routes = dict(routes)
-
-    def classify(self, message: MailMessage) -> Classification:
-        result = self.classifier.classify(message)
-        destination = self.routes.get(result.category)
-        if not destination or destination == result.destination or result.source == "user-rule":
-            return result
-        return replace(
-            result,
-            destination=destination,
-            signals=(*result.signals, f"category-route:{result.category.value}"),
-            source=f"{result.source}+category-route",
-        )
-
-
 class GuardedHybridClassifier:
-    """Use a model for semantics while retaining deterministic safety authority.
+    """Use the model for nuance while retaining deterministic safety authority."""
 
-    User rules are applied last so they override both model and heuristic output.
-    Model confidence is capped when it disagrees with the deterministic baseline,
-    preventing a disagreement from crossing the execution threshold by itself.
-    """
-
-    ALWAYS_IMPORTANT = {Category.IMPORTANT, Category.SUSPICIOUS}
-    NEVER_IMPORTANT = {Category.MARKETING, Category.NEWSLETTER, Category.SPAM}
+    SAFETY_SIGNAL_PREFIXES = ("spam:", "suspicious:", "agent-instruction:", "auth:", "important:")
 
     def __init__(
         self,
@@ -260,27 +281,11 @@ class GuardedHybridClassifier:
         self.baseline = baseline
         self.rule_engine = RuleEngine(rules)
 
-    def _guard_importance(
-        self,
-        model_result: Classification,
-        baseline_result: Classification,
-    ) -> bool:
-        if baseline_result.important or model_result.category in self.ALWAYS_IMPORTANT:
-            return True
-        if model_result.category in self.NEVER_IMPORTANT:
-            return False
-        return False
-
-    def _importance_confidence(
-        self,
-        model_result: Classification,
-        baseline_result: Classification,
-    ) -> float:
-        if baseline_result.important:
-            return baseline_result.notification_confidence
-        if model_result.category in self.ALWAYS_IMPORTANT:
-            return model_result.notification_confidence
-        return baseline_result.notification_confidence
+    @classmethod
+    def _has_safety_signal(cls, result: Classification) -> bool:
+        return any(
+            signal.startswith(cls.SAFETY_SIGNAL_PREFIXES) for signal in result.signals
+        )
 
     def classify(self, message: MailMessage) -> Classification:
         baseline_result = self.baseline.classify(message)
@@ -293,33 +298,48 @@ class GuardedHybridClassifier:
                     f"{baseline_result.rationale} Model backend failed; "
                     "deterministic fallback used."
                 ),
-                signals=(
-                    *baseline_result.signals,
-                    f"model-fallback:{type(exc).__name__}",
-                ),
+                signals=(*baseline_result.signals, f"model-fallback:{type(exc).__name__}"),
                 source=f"{baseline_result.source}-fallback",
             )
         else:
-            agreed = model_result.category is baseline_result.category
-            confidence = (
-                model_result.confidence
-                if agreed
-                else min(model_result.confidence, 0.74)
-            )
-            guarded = replace(
-                model_result,
-                confidence=confidence,
-                important=self._guard_importance(model_result, baseline_result),
-                importance_confidence=self._importance_confidence(
-                    model_result, baseline_result
-                ),
-                signals=(
-                    *model_result.signals,
-                    *(f"baseline:{signal}" for signal in baseline_result.signals),
-                    f"baseline-category:{baseline_result.category.value}",
-                    f"model-important:{str(model_result.important).lower()}",
-                    "baseline-agreement" if agreed else "baseline-disagreement",
-                ),
-                source="ollama+guards",
-            )
+            route_agreed = model_result.destination == baseline_result.destination
+            attention_agreed = model_result.attention is baseline_result.attention
+            if self._has_safety_signal(baseline_result):
+                guarded = replace(
+                    baseline_result,
+                    confidence=max(baseline_result.confidence, model_result.confidence if route_agreed else 0),
+                    notification_summary=(
+                        model_result.notification_summary
+                        or baseline_result.notification_summary
+                    ),
+                    signals=(
+                        *model_result.signals,
+                        *(f"baseline:{signal}" for signal in baseline_result.signals),
+                        "baseline-safety-authority",
+                    ),
+                    source="ollama+guards",
+                )
+            else:
+                confidence = (
+                    model_result.confidence
+                    if route_agreed
+                    else min(model_result.confidence, 0.74)
+                )
+                attention_confidence = (
+                    model_result.notification_confidence
+                    if attention_agreed
+                    else min(model_result.notification_confidence, 0.74)
+                )
+                guarded = replace(
+                    model_result,
+                    confidence=confidence,
+                    attention_confidence=attention_confidence,
+                    signals=(
+                        *model_result.signals,
+                        *(f"baseline:{signal}" for signal in baseline_result.signals),
+                        "baseline-route-agreement" if route_agreed else "baseline-route-disagreement",
+                        "baseline-attention-agreement" if attention_agreed else "baseline-attention-disagreement",
+                    ),
+                    source="ollama+guards",
+                )
         return self.rule_engine.apply(message, guarded)

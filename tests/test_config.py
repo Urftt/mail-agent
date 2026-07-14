@@ -26,7 +26,7 @@ class SettingsTests(unittest.TestCase):
             env_path.write_text(
                 "MAIL_AGENT_IMAP_PASSWORD='literal$VALUE!#'\n"
                 "MAIL_AGENT_IMAP_USER=from-file\n"
-                "MAIL_AGENT_ALLOWED_DESTINATIONS=Marketing, Support\n",
+                "MAIL_AGENT_ALLOWED_DESTINATIONS=Promotions, Inbox\n",
                 encoding="utf-8",
             )
             with patch.dict(
@@ -38,7 +38,27 @@ class SettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.imap_user, "from-environment")
         self.assertEqual(settings.imap_password, "literal$VALUE!#")
-        self.assertEqual(settings.allowed_destinations, frozenset({"Marketing", "Support"}))
+        self.assertEqual(settings.allowed_destinations, frozenset({"Promotions", "Inbox"}))
+
+    def test_attention_threshold_accepts_legacy_name_but_new_name_wins(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "MAIL_AGENT_IMPORTANT_THRESHOLD": "0.61",
+                "MAIL_AGENT_ATTENTION_THRESHOLD": "0.82",
+            },
+            clear=True,
+        ):
+            current = Settings.from_env(env_file=Path("/nonexistent/.env"))
+        with patch.dict(
+            os.environ,
+            {"MAIL_AGENT_IMPORTANT_THRESHOLD": "0.61"},
+            clear=True,
+        ):
+            legacy = Settings.from_env(env_file=Path("/nonexistent/.env"))
+
+        self.assertEqual(current.attention_threshold, 0.82)
+        self.assertEqual(legacy.attention_threshold, 0.61)
 
     def test_invalid_boolean_fails_closed(self) -> None:
         with patch.dict(os.environ, {"MAIL_AGENT_DRY_RUN": "perhaps"}, clear=True):

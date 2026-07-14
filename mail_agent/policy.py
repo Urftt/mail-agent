@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from mail_agent.models import Category, Classification, RoutingPlan
+from mail_agent.models import Classification, CleanupAction, RoutingPlan
 
 
 @dataclass(frozen=True, slots=True)
 class PolicyConfig:
     dry_run: bool = True
     allowed_destinations: frozenset[str] = frozenset()
-    important_threshold: float = 0.78
+    attention_threshold: float = 0.78
     route_threshold: float = 0.85
     trash_spam: bool = False
     trash_destination: str = "Trash"
@@ -21,16 +21,16 @@ class DecisionPolicy:
 
     def plan(self, classification: Classification) -> RoutingPlan:
         destination = classification.destination
-        notify = classification.important and (
+        notify = classification.attention.notifies_now and (
             classification.notification_confidence
-            >= self.config.important_threshold
+            >= self.config.attention_threshold
         )
         unresolved_model_disagreement = (
-            "baseline-disagreement" in classification.signals
+            "baseline-route-disagreement" in classification.signals
             and classification.source != "user-rule"
         )
 
-        if classification.category is Category.SPAM and self.config.trash_spam:
+        if classification.cleanup is CleanupAction.DELETE and self.config.trash_spam:
             destination = self.config.trash_destination
 
         if destination == "Inbox":
@@ -56,5 +56,6 @@ class DecisionPolicy:
             action=action,
             destination=destination,
             notify=notify,
+            cleanup=classification.cleanup,
             reason=reason,
         )

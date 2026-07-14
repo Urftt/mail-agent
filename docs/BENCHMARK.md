@@ -1,9 +1,11 @@
 # Local Gemma 4 POC benchmark
 
 Environment: macOS POC, Ollama, `gemma4:e4b-it-qat`, CPU-oriented local execution.
-Corpus: eight synthetic boundary cases; no personal mailbox data.
+Corpus: synthetic boundary cases only; no personal mailbox data.
 
-## Observed results
+## Historical category-model result
+
+The first benchmark used the earlier category plus `important` model:
 
 | Configuration | Cases | Category accuracy | Importance accuracy | Mean latency |
 |---|---:|---:|---:|---:|
@@ -14,33 +16,36 @@ Corpus: eight synthetic boundary cases; no personal mailbox data.
 | Structured-output compatibility smoke test | 1 | 100% | 100% | 30.5 s/mail |
 | Deterministic fallback | 8 | 100% | 100% | <1 ms/mail |
 
-The synthetic corpus is deliberately small, so these percentages are engineering
-signals rather than product-quality claims. The useful finding is qualitative:
-Gemma was excellent at semantic category selection, but its raw `important` boolean
-was inconsistent. It over-notified a routine support reply and a casual dinner
-invitation, while under-notifying phishing and prompt-injection messages.
+These percentages were engineering signals, not product-quality claims. The useful
+finding was that raw importance prediction was inconsistent: it over-notified some
+routine mail while under-notifying phishing and prompt-injection cases. That result
+motivated independent confidence and deterministic safety guards.
 
-The structured-output smoke test was a single possibly cold run, so its latency is
-not directly comparable to the multi-case averages. It verifies that the installed
-Gemma/Ollama combination accepts the strict JSON Schema without using fallback.
+The structured-output smoke test was a possibly cold single run, so its latency is
+not directly comparable to the multi-case averages.
 
-## Decision
+## Current outcome benchmark
 
-- Gemma owns semantic category selection.
-- Deterministic guards own notification importance.
-- SQLite owner rules override both.
-- Route confidence is separate from importance confidence, so uncertainty about a
-  folder cannot suppress a deterministic important-mail alert.
-- Model/baseline disagreement cannot execute until an owner rule resolves it.
-- CPU latency is acceptable for background new-mail triage on the Mac, but must be
-  re-benchmarked on the Ryzen 5 5600X before Unraid deployment.
+Schema v2 evaluates the complete handling outcome:
 
-Run the repeatable benchmark with:
+- destination folder;
+- attention policy;
+- cleanup proposal; and
+- exact outcome, which requires all three to match.
+
+The current synthetic corpus includes seller promotion versus support, a wanted
+newsletter, personal mail, failed payment, routine receipt, phishing, obvious spam,
+and an email prompt-injection attempt. Run it with:
 
 ```bash
 python3 -m mail_agent evaluate --classifier heuristic
 python3 -m mail_agent evaluate --classifier ollama
 ```
 
-Before enabling real moves, replace synthetic confidence with an owner-labeled,
-privacy-preserving evaluation set from shadow-mode audit decisions.
+The deterministic fallback should remain fast and exact on this safety corpus.
+Gemma latency is acceptable for background triage on the MacBook but must be
+re-measured on the Unraid CPU before deployment.
+
+Before real moves are enabled, replace synthetic confidence with an owner-labeled,
+privacy-preserving sample from shadow-mode decisions. Track false-silent attention
+outcomes separately from folder mistakes because their user cost is different.

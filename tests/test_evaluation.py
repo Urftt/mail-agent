@@ -17,7 +17,8 @@ class EvaluationTests(unittest.TestCase):
         report = evaluate_classifier(HeuristicClassifier())
 
         self.assertEqual(report["summary"]["cases"], len(evaluation_cases()))
-        self.assertGreaterEqual(report["summary"]["category_accuracy"], 0.75)
+        self.assertGreaterEqual(report["summary"]["outcome_accuracy"], 0.75)
+        self.assertGreaterEqual(report["summary"]["attention_accuracy"], 0.85)
         self.assertEqual(report["summary"]["fallback_count"], 0)
         self.assertEqual(len(report["results"]), len(evaluation_cases()))
 

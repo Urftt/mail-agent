@@ -7,7 +7,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from mail_agent.models import Category, Classification, MailMessage
+from mail_agent.models import (
+    LEGACY_DESTINATION_MAP,
+    AttentionPolicy,
+    Classification,
+    CleanupAction,
+    MailMessage,
+    default_attention_for,
+)
 from mail_agent.rules import RoutingRule
 
 
@@ -28,10 +35,13 @@ CREATE TABLE IF NOT EXISTS messages (
     body_preview TEXT NOT NULL DEFAULT '',
     body_hash TEXT NOT NULL,
     headers_json TEXT NOT NULL DEFAULT '{}',
-    category TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
     confidence REAL NOT NULL,
     rationale TEXT NOT NULL,
     destination TEXT NOT NULL,
+    attention_policy TEXT NOT NULL DEFAULT 'quiet',
+    cleanup_action TEXT NOT NULL DEFAULT 'keep',
+    notification_summary TEXT NOT NULL DEFAULT '',
     classifier_source TEXT NOT NULL,
     ingested_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -59,8 +69,10 @@ CREATE INDEX IF NOT EXISTS idx_decisions_created_at ON decisions(created_at);
 CREATE TABLE IF NOT EXISTS feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    correct_category TEXT NOT NULL,
+    correct_category TEXT NOT NULL DEFAULT '',
     correct_destination TEXT NOT NULL,
+    correct_attention TEXT NOT NULL DEFAULT 'quiet',
+    correct_cleanup TEXT NOT NULL DEFAULT 'keep',
     note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -72,6 +84,8 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     pattern TEXT NOT NULL,
     category TEXT,
     destination TEXT NOT NULL,
+    attention_policy TEXT,
+    cleanup_action TEXT,
     priority INTEGER NOT NULL DEFAULT 100,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     created_at TEXT NOT NULL,
@@ -85,6 +99,9 @@ CREATE TABLE IF NOT EXISTS category_routes (
     updated_at TEXT NOT NULL
 );
 """
+
+
+CURRENT_SCHEMA_VERSION = 2
 
 
 def _now() -> str:
@@ -113,7 +130,124 @@ class Database:
 
     def initialize(self) -> None:
         self.connection.executescript(SCHEMA)
+        self._migrate_attention_model()
         self.connection.commit()
+
+    def _table_columns(self, table: str) -> set[str]:
+        rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(row["name"]) for row in rows}
+
+    def _migrate_attention_model(self) -> None:
+        version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+        if version >= CURRENT_SCHEMA_VERSION:
+            return
+
+        additions = {
+            "messages": {
+                "attention_policy": "TEXT NOT NULL DEFAULT 'quiet'",
+                "cleanup_action": "TEXT NOT NULL DEFAULT 'keep'",
+                "notification_summary": "TEXT NOT NULL DEFAULT ''",
+            },
+            "feedback": {
+                "correct_attention": "TEXT NOT NULL DEFAULT 'quiet'",
+                "correct_cleanup": "TEXT NOT NULL DEFAULT 'keep'",
+            },
+            "routing_rules": {
+                "attention_policy": "TEXT",
+                "cleanup_action": "TEXT",
+            },
+        }
+        for table, columns in additions.items():
+            existing = self._table_columns(table)
+            for name, declaration in columns.items():
+                if name not in existing:
+                    self.connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
+                    )
+
+        classification_rows = self.connection.execute(
+            """
+            SELECT m.id, m.subject, m.sender_email, m.category, m.destination,
+                   (SELECT d.metadata_json FROM decisions AS d
+                    WHERE d.message_id = m.id AND d.action = 'classify'
+                    ORDER BY d.id DESC LIMIT 1) AS metadata_json
+            FROM messages AS m
+            """
+        ).fetchall()
+        for row in classification_rows:
+            destination = LEGACY_DESTINATION_MAP.get(
+                str(row["destination"]), str(row["destination"])
+            )
+            attention = default_attention_for(destination)
+            cleanup = CleanupAction.KEEP
+            legacy_category = str(row["category"] or "").casefold()
+            metadata = self._classification_metadata(row["metadata_json"])
+            if legacy_category in {"important", "suspicious"} or bool(
+                metadata.get("important", False)
+            ):
+                attention = AttentionPolicy.RADAR
+            if legacy_category == "spam":
+                cleanup = CleanupAction.DELETE
+            summary = ""
+            if attention.notifies_now:
+                subject = " ".join(str(row["subject"] or "New message").split())[:180]
+                summary = f"{subject} — from {row['sender_email']}"[:280]
+            self.connection.execute(
+                """
+                UPDATE messages
+                SET destination = ?, attention_policy = ?, cleanup_action = ?,
+                    notification_summary = ?
+                WHERE id = ?
+                """,
+                (destination, attention.value, cleanup.value, summary, int(row["id"])),
+            )
+        feedback_rows = self.connection.execute(
+            "SELECT id, message_id, correct_category, correct_destination FROM feedback"
+        ).fetchall()
+        for row in feedback_rows:
+            destination = LEGACY_DESTINATION_MAP.get(
+                str(row["correct_destination"]), str(row["correct_destination"])
+            )
+            attention = default_attention_for(destination)
+            cleanup = CleanupAction.KEEP
+            legacy_category = str(row["correct_category"] or "").casefold()
+            if legacy_category in {"important", "suspicious"}:
+                attention = AttentionPolicy.RADAR
+            if legacy_category == "spam":
+                cleanup = CleanupAction.DELETE
+            self.connection.execute(
+                """
+                UPDATE feedback
+                SET correct_destination = ?, correct_attention = ?, correct_cleanup = ?
+                WHERE id = ?
+                """,
+                (destination, attention.value, cleanup.value, int(row["id"])),
+            )
+
+        rule_rows = self.connection.execute(
+            "SELECT id, category, destination FROM routing_rules"
+        ).fetchall()
+        for row in rule_rows:
+            destination = LEGACY_DESTINATION_MAP.get(
+                str(row["destination"]), str(row["destination"])
+            )
+            attention = default_attention_for(destination)
+            cleanup = CleanupAction.KEEP
+            legacy_category = str(row["category"] or "").casefold()
+            if legacy_category in {"important", "suspicious"}:
+                attention = AttentionPolicy.RADAR
+            if legacy_category == "spam":
+                cleanup = CleanupAction.DELETE
+            self.connection.execute(
+                """
+                UPDATE routing_rules
+                SET destination = ?, attention_policy = ?, cleanup_action = ?
+                WHERE id = ?
+                """,
+                (destination, attention.value, cleanup.value, int(row["id"])),
+            )
+
+        self.connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
     def close(self) -> None:
         self.connection.close()
@@ -139,10 +273,13 @@ class Database:
             message.preview,
             message.body_hash,
             json.dumps(message.headers, ensure_ascii=False, sort_keys=True),
-            classification.category.value,
+            "",
             classification.confidence,
             classification.rationale,
             classification.destination,
+            classification.attention.value,
+            classification.cleanup.value,
+            classification.notification_summary,
             classification.source,
             timestamp,
             timestamp,
@@ -153,8 +290,9 @@ class Database:
                 mailbox, external_uid, internet_message_id, thread_key,
                 sender_email, sender_name, recipients_json, subject, received_at,
                 body_preview, body_hash, headers_json, category, confidence,
-                rationale, destination, classifier_source, ingested_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                rationale, destination, attention_policy, cleanup_action,
+                notification_summary, classifier_source, ingested_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mailbox, external_uid) DO UPDATE SET
                 internet_message_id = excluded.internet_message_id,
                 thread_key = excluded.thread_key,
@@ -170,6 +308,9 @@ class Database:
                 confidence = excluded.confidence,
                 rationale = excluded.rationale,
                 destination = excluded.destination,
+                attention_policy = excluded.attention_policy,
+                cleanup_action = excluded.cleanup_action,
+                notification_summary = excluded.notification_summary,
                 classifier_source = excluded.classifier_source,
                 updated_at = excluded.updated_at
             """,
@@ -228,17 +369,26 @@ class Database:
         self,
         *,
         message_id: int,
-        correct_category: Category,
         correct_destination: str,
+        correct_attention: AttentionPolicy,
+        correct_cleanup: CleanupAction,
         note: str = "",
     ) -> int:
         cursor = self.connection.execute(
             """
             INSERT INTO feedback (
-                message_id, correct_category, correct_destination, note, created_at
-            ) VALUES (?, ?, ?, ?, ?)
+                message_id, correct_category, correct_destination,
+                correct_attention, correct_cleanup, note, created_at
+            ) VALUES (?, '', ?, ?, ?, ?, ?)
             """,
-            (message_id, correct_category.value, correct_destination, note, _now()),
+            (
+                message_id,
+                correct_destination,
+                correct_attention.value,
+                correct_cleanup.value,
+                note,
+                _now(),
+            ),
         )
         self.connection.commit()
         return int(cursor.lastrowid)
@@ -248,16 +398,17 @@ class Database:
         cursor = self.connection.execute(
             """
             INSERT INTO routing_rules (
-                name, field, pattern, category, destination, priority,
-                enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                name, field, pattern, category, destination, attention_policy,
+                cleanup_action, priority, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rule.name,
                 rule.field,
                 rule.pattern,
-                rule.category.value if rule.category else None,
                 rule.destination,
+                rule.attention.value if rule.attention else None,
+                rule.cleanup.value if rule.cleanup else None,
                 rule.priority,
                 int(rule.enabled),
                 timestamp,
@@ -274,14 +425,15 @@ class Database:
         self.connection.execute(
             """
             INSERT INTO routing_rules (
-                name, field, pattern, category, destination, priority,
-                enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                name, field, pattern, category, destination, attention_policy,
+                cleanup_action, priority, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 field = excluded.field,
                 pattern = excluded.pattern,
-                category = excluded.category,
                 destination = excluded.destination,
+                attention_policy = excluded.attention_policy,
+                cleanup_action = excluded.cleanup_action,
                 priority = excluded.priority,
                 enabled = excluded.enabled,
                 updated_at = excluded.updated_at
@@ -290,8 +442,9 @@ class Database:
                 rule.name,
                 rule.field,
                 rule.pattern,
-                rule.category.value if rule.category else None,
                 rule.destination,
+                rule.attention.value if rule.attention else None,
+                rule.cleanup.value if rule.cleanup else None,
                 rule.priority,
                 int(rule.enabled),
                 timestamp,
@@ -316,8 +469,17 @@ class Database:
                 name=str(row["name"]),
                 field=str(row["field"]),
                 pattern=str(row["pattern"]),
-                category=Category(row["category"]) if row["category"] else None,
                 destination=str(row["destination"]),
+                attention=(
+                    AttentionPolicy(str(row["attention_policy"]))
+                    if row["attention_policy"]
+                    else None
+                ),
+                cleanup=(
+                    CleanupAction(str(row["cleanup_action"]))
+                    if row["cleanup_action"]
+                    else None
+                ),
                 priority=int(row["priority"]),
                 enabled=bool(row["enabled"]),
             )
@@ -330,41 +492,12 @@ class Database:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def set_category_route(self, category: Category, destination: str) -> None:
-        timestamp = _now()
-        self.connection.execute(
-            """
-            INSERT INTO category_routes (
-                category, destination, created_at, updated_at
-            ) VALUES (?, ?, ?, ?)
-            ON CONFLICT(category) DO UPDATE SET
-                destination = excluded.destination,
-                updated_at = excluded.updated_at
-            """,
-            (category.value, destination, timestamp, timestamp),
-        )
-        self.connection.commit()
-
-    def load_category_routes(self) -> dict[Category, str]:
-        rows = self.connection.execute(
-            "SELECT category, destination FROM category_routes ORDER BY category"
-        ).fetchall()
-        return {Category(str(row["category"])): str(row["destination"]) for row in rows}
-
-    def list_category_routes(self) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            "SELECT category, destination, created_at, updated_at "
-            "FROM category_routes ORDER BY category"
-        ).fetchall()
-        return [dict(row) for row in rows]
-
     def destination_choices(self) -> list[str]:
         rows = self.connection.execute(
             """
             SELECT destination FROM messages
             UNION SELECT correct_destination FROM feedback
             UNION SELECT destination FROM routing_rules
-            UNION SELECT destination FROM category_routes
             ORDER BY destination COLLATE NOCASE
             """
         ).fetchall()
@@ -376,8 +509,9 @@ class Database:
             SELECT
                 d.id, d.action, d.status, d.destination, d.reason,
                 d.metadata_json, d.created_at,
-                m.id AS message_id, m.sender_email, m.subject, m.category,
-                m.confidence, m.classifier_source, m.thread_key
+                m.id AS message_id, m.sender_email, m.subject,
+                m.attention_policy, m.cleanup_action, m.confidence,
+                m.classifier_source, m.thread_key
             FROM decisions AS d
             JOIN messages AS m ON m.id = d.message_id
             ORDER BY d.id DESC
@@ -413,8 +547,8 @@ class Database:
     def thread_history(self, thread_key: str, *, limit: int = 10) -> list[dict[str, Any]]:
         rows = self.connection.execute(
             """
-            SELECT id, sender_email, subject, body_preview, category, destination,
-                   received_at, classifier_source
+            SELECT id, sender_email, subject, body_preview, destination,
+                   attention_policy, cleanup_action, received_at, classifier_source
             FROM messages
             WHERE thread_key = ?
             ORDER BY id DESC
@@ -429,16 +563,17 @@ class Database:
         *,
         message_id: int,
         status: str,
-        category: Category,
         destination: str,
+        attention: AttentionPolicy,
+        cleanup: CleanupAction,
         note: str = "",
     ) -> int:
         if status not in {"accepted", "corrected"}:
             raise ValueError("review status must be accepted or corrected")
         reason = (
-            "Owner accepted the classification."
+            "Owner accepted the handling outcome."
             if status == "accepted"
-            else "Owner corrected the classification."
+            else "Owner corrected the handling outcome."
         )
         return self.record_decision(
             message_id=message_id,
@@ -447,8 +582,9 @@ class Database:
             destination=destination,
             reason=reason,
             metadata={
-                "category": category.value,
                 "destination": destination,
+                "attention": attention.value,
+                "cleanup": cleanup.value,
                 "note": note[:2_000],
             },
         )
@@ -467,7 +603,7 @@ class Database:
         self,
         *,
         limit: int = 100,
-        category: Category | None = None,
+        destination: str | None = None,
         review_state: str = "unreviewed",
         query: str = "",
     ) -> list[dict[str, Any]]:
@@ -476,11 +612,25 @@ class Database:
         if not 1 <= limit <= 500:
             raise ValueError("review limit must be between 1 and 500")
 
-        effective_category = """
+        effective_destination = """
             COALESCE(
-                (SELECT f.correct_category FROM feedback AS f
+                (SELECT f.correct_destination FROM feedback AS f
                  WHERE f.message_id = m.id ORDER BY f.id DESC LIMIT 1),
-                m.category
+                m.destination
+            )
+        """
+        effective_attention = """
+            COALESCE(
+                (SELECT f.correct_attention FROM feedback AS f
+                 WHERE f.message_id = m.id ORDER BY f.id DESC LIMIT 1),
+                m.attention_policy
+            )
+        """
+        effective_cleanup = """
+            COALESCE(
+                (SELECT f.correct_cleanup FROM feedback AS f
+                 WHERE f.message_id = m.id ORDER BY f.id DESC LIMIT 1),
+                m.cleanup_action
             )
         """
         review_status = """
@@ -490,9 +640,9 @@ class Database:
         """
         conditions: list[str] = []
         parameters: list[Any] = []
-        if category is not None:
-            conditions.append(f"{effective_category} = ?")
-            parameters.append(category.value)
+        if destination:
+            conditions.append(f"{effective_destination} = ?")
+            parameters.append(destination)
         if review_state == "unreviewed":
             conditions.append(f"{review_status} IS NULL")
         elif review_state == "reviewed":
@@ -513,16 +663,15 @@ class Database:
             SELECT
                 m.id, m.mailbox, m.external_uid, m.internet_message_id,
                 m.thread_key, m.sender_email, m.sender_name, m.subject,
-                m.received_at, m.body_preview, m.category AS original_category,
-                m.confidence, m.rationale,
-                m.destination AS original_destination, m.classifier_source,
+                m.received_at, m.body_preview, m.confidence, m.rationale,
+                m.destination AS original_destination,
+                m.attention_policy AS original_attention,
+                m.cleanup_action AS original_cleanup,
+                m.notification_summary, m.classifier_source,
                 m.ingested_at, m.updated_at,
-                {effective_category} AS category,
-                COALESCE(
-                    (SELECT f.correct_destination FROM feedback AS f
-                     WHERE f.message_id = m.id ORDER BY f.id DESC LIMIT 1),
-                    m.destination
-                ) AS destination,
+                {effective_destination} AS destination,
+                {effective_attention} AS attention,
+                {effective_cleanup} AS cleanup,
                 {review_status} AS review_status,
                 (SELECT d.metadata_json FROM decisions AS d
                  WHERE d.message_id = m.id AND d.action = 'classify'
@@ -539,13 +688,18 @@ class Database:
         for row in rows:
             item = dict(row)
             metadata = self._classification_metadata(item.pop("classification_metadata"))
-            item["important"] = bool(metadata.get("important", False))
-            item["importance_confidence"] = float(
-                metadata.get("importance_confidence", item["confidence"])
+            item["attention_confidence"] = float(
+                metadata.get(
+                    "attention_confidence",
+                    metadata.get("importance_confidence", item["confidence"]),
+                )
             )
             signals = metadata.get("signals", [])
             item["signals"] = signals if isinstance(signals, list) else []
-            item["corrected"] = item["category"] != item["original_category"]
+            item["corrected"] = any(
+                item[field] != item[f"original_{field}"]
+                for field in ("destination", "attention", "cleanup")
+            )
             messages.append(item)
         return messages
 
@@ -567,21 +721,18 @@ class Database:
         active_rules = self.connection.execute(
             "SELECT COUNT(*) FROM routing_rules WHERE enabled = 1"
         ).fetchone()[0]
-        category_routes = self.connection.execute(
-            "SELECT COUNT(*) FROM category_routes"
-        ).fetchone()[0]
-        category_rows = self.connection.execute(
+        destination_rows = self.connection.execute(
             """
             SELECT
                 COALESCE(
-                    (SELECT f.correct_category FROM feedback AS f
+                    (SELECT f.correct_destination FROM feedback AS f
                      WHERE f.message_id = m.id ORDER BY f.id DESC LIMIT 1),
-                    m.category
-                ) AS category,
+                    m.destination
+                ) AS destination,
                 COUNT(*) AS count
             FROM messages AS m
             GROUP BY 1
-            ORDER BY count DESC, category
+            ORDER BY count DESC, destination
             """
         ).fetchall()
         return {
@@ -589,8 +740,10 @@ class Database:
             "unreviewed": int(totals["unreviewed"] or 0),
             "corrected": int(corrected or 0),
             "active_rules": int(active_rules or 0),
-            "category_routes": int(category_routes or 0),
-            "categories": {str(row["category"]): int(row["count"]) for row in category_rows},
+            "destinations": {
+                str(row["destination"]): int(row["count"])
+                for row in destination_rows
+            },
         }
 
     def message_context(self, message_id: int) -> dict[str, Any] | None:
@@ -606,20 +759,26 @@ class Database:
         ).fetchall()
         feedback = self.connection.execute(
             """
-            SELECT id, correct_category, correct_destination, note, created_at
+            SELECT id, correct_destination, correct_attention, correct_cleanup,
+                   note, created_at
             FROM feedback WHERE message_id = ? ORDER BY id DESC
             """,
             (message_id,),
         ).fetchall()
         latest_feedback = feedback[0] if feedback else None
-        message["original_category"] = message["category"]
         message["original_destination"] = message["destination"]
+        message["original_attention"] = message["attention_policy"]
+        message["original_cleanup"] = message["cleanup_action"]
         if latest_feedback:
-            message["category"] = latest_feedback["correct_category"]
             message["destination"] = latest_feedback["correct_destination"]
-            message["corrected"] = True
-        else:
-            message["corrected"] = False
+            message["attention_policy"] = latest_feedback["correct_attention"]
+            message["cleanup_action"] = latest_feedback["correct_cleanup"]
+        message["attention"] = message["attention_policy"]
+        message["cleanup"] = message["cleanup_action"]
+        message["corrected"] = any(
+            message[field] != message[f"original_{field}"]
+            for field in ("destination", "attention", "cleanup")
+        )
         classification = next(
             (row for row in decisions if row["action"] == "classify"),
             None,
@@ -631,9 +790,11 @@ class Database:
         metadata = self._classification_metadata(
             classification["metadata_json"] if classification else ""
         )
-        message["important"] = bool(metadata.get("important", False))
-        message["importance_confidence"] = float(
-            metadata.get("importance_confidence", message["confidence"])
+        message["attention_confidence"] = float(
+            metadata.get(
+                "attention_confidence",
+                metadata.get("importance_confidence", message["confidence"]),
+            )
         )
         message["signals"] = metadata.get("signals", [])
         message["review_status"] = review["status"] if review else None

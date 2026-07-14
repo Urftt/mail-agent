@@ -19,7 +19,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from mail_agent.config import Settings, write_env_file
 from mail_agent.db import Database
-from mail_agent.models import CATEGORY_DESTINATIONS, Category
+from mail_agent.models import (
+    DEFAULT_DESTINATIONS,
+    AttentionPolicy,
+    CleanupAction,
+)
 from mail_agent.operations import scan_mail
 from mail_agent.rules import RoutingRule
 from mail_agent.web_views import (
@@ -116,7 +120,7 @@ class WebApplication:
 
     def _destination_choices(self, database: Database) -> list[str]:
         choices = {
-            *CATEGORY_DESTINATIONS.values(),
+            *DEFAULT_DESTINATIONS,
             *self.settings.allowed_destinations,
             *database.destination_choices(),
         }
@@ -130,12 +134,7 @@ class WebApplication:
         error: str = "",
     ) -> str:
         parameters = parameters or {}
-        category_value = parameters.get("category", "")
-        try:
-            category = Category(category_value) if category_value else None
-        except ValueError:
-            category = None
-            category_value = ""
+        destination_filter = parameters.get("destination", "")[:255]
         review_state = parameters.get("state", "unreviewed")
         if review_state not in {"unreviewed", "reviewed", "all"}:
             review_state = "unreviewed"
@@ -144,7 +143,7 @@ class WebApplication:
             summary = database.dashboard_summary()
             messages = database.list_messages_for_review(
                 limit=100,
-                category=category,
+                destination=destination_filter or None,
                 review_state=review_state,
                 query=query,
             )
@@ -156,7 +155,7 @@ class WebApplication:
             csrf_token=self.csrf_token,
             classifier=settings.classifier,
             credentials_present=bool(settings.imap_user and settings.imap_password),
-            category_filter=category_value,
+            destination_filter=destination_filter,
             review_state=review_state,
             query=query,
             destinations=destinations,
@@ -187,11 +186,9 @@ class WebApplication:
         with self.database() as database:
             summary = database.dashboard_summary()
             rules = database.list_rules()
-            category_routes = database.list_category_routes()
             destinations = self._destination_choices(database)
         return rules_page(
             rules=rules,
-            category_routes=category_routes,
             destinations=destinations,
             summary=summary,
             csrf_token=self.csrf_token,
@@ -240,20 +237,22 @@ class WebApplication:
             database.record_review(
                 message_id=message_id,
                 status="accepted",
-                category=Category(str(message["category"])),
                 destination=_destination(str(message["destination"])),
+                attention=AttentionPolicy(str(message["attention"])),
+                cleanup=CleanupAction(str(message["cleanup"])),
             )
         return message_id
 
     def correct(self, form: dict[str, str]) -> tuple[int, bool]:
         message_id = int(_form_value(form, "message_id", limit=20))
-        category = Category(_form_value(form, "category", limit=40))
         destination = _form_destination(form)
+        attention = AttentionPolicy(_form_value(form, "attention", limit=20))
+        cleanup = CleanupAction(_form_value(form, "cleanup", limit=20))
         note = _form_value(form, "note")
         learn_scope = _form_value(form, "learn_scope", limit=40) or "none"
         if learn_scope not in {
             "none",
-            "category",
+            "list_id",
             "sender_email",
             "sender_domain",
             "subject",
@@ -266,14 +265,18 @@ class WebApplication:
             if message is None:
                 raise ValueError(f"message {message_id} does not exist")
             rule: RoutingRule | None = None
-            if learn_scope == "category":
-                database.set_category_route(category, destination)
-                rule_created = True
-            elif learn_scope != "none":
+            if learn_scope != "none":
                 if learn_scope == "sender_email":
                     raw_value = str(message["sender_email"])
                 elif learn_scope == "sender_domain":
                     raw_value = str(message["sender_email"]).rpartition("@")[2]
+                elif learn_scope == "list_id":
+                    try:
+                        parsed_headers = json.loads(str(message["headers_json"]))
+                    except json.JSONDecodeError:
+                        parsed_headers = {}
+                    headers = parsed_headers if isinstance(parsed_headers, dict) else {}
+                    raw_value = str(headers.get("list-id", ""))
                 else:
                     raw_value = str(message["subject"])
                 if not raw_value:
@@ -283,16 +286,18 @@ class WebApplication:
                 ).hexdigest()
                 rule = RoutingRule(
                     name=f"learned-{learn_scope}-{value_fingerprint}",
-                    field=learn_scope,
+                    field="header:list-id" if learn_scope == "list_id" else learn_scope,
                     pattern=f"^{re.escape(raw_value)}$",
-                    category=category,
                     destination=destination,
+                    attention=attention,
+                    cleanup=cleanup,
                     priority=50,
                 )
             database.add_feedback(
                 message_id=message_id,
-                correct_category=category,
                 correct_destination=destination,
+                correct_attention=attention,
+                correct_cleanup=cleanup,
                 note=note,
             )
             if rule is not None:
@@ -301,8 +306,9 @@ class WebApplication:
             database.record_review(
                 message_id=message_id,
                 status="corrected",
-                category=category,
                 destination=destination,
+                attention=attention,
+                cleanup=cleanup,
                 note=note,
             )
         return message_id, rule_created
@@ -318,8 +324,9 @@ class WebApplication:
             name=name,
             field=_form_value(form, "field", limit=100),
             pattern=_form_value(form, "pattern", limit=500),
-            category=Category(_form_value(form, "category", limit=40)),
             destination=_form_destination(form),
+            attention=AttentionPolicy(_form_value(form, "attention", limit=20)),
+            cleanup=CleanupAction(_form_value(form, "cleanup", limit=20)),
             priority=priority,
         )
         with self.database() as database:
@@ -333,13 +340,6 @@ class WebApplication:
         with self.database() as database:
             database.set_rule_enabled(rule_id, enabled=enabled_value == "true")
         return rule_id
-
-    def set_category_route(self, form: dict[str, str]) -> Category:
-        category = Category(_form_value(form, "category", limit=40))
-        destination = _form_destination(form)
-        with self.database() as database:
-            database.set_category_route(category, destination)
-        return category
 
     def save_setup(self, form: dict[str, str]) -> None:
         username = _form_value(form, "username", limit=500)
@@ -621,7 +621,7 @@ class MailroomHandler(BaseHTTPRequestHandler):
             return_to = _safe_return_to(form.get("return_to", "/"))
             if path == "/review/accept":
                 app.accept(form)
-                self._redirect(return_to, notice="Classification accepted.")
+                self._redirect(return_to, notice="Handling outcome accepted.")
             elif path == "/review/correct":
                 message_id, learned = app.correct(form)
                 destination = _safe_return_to(
@@ -639,12 +639,6 @@ class MailroomHandler(BaseHTTPRequestHandler):
             elif path == "/rules/toggle":
                 app.toggle_rule(form)
                 self._redirect("/rules", notice="Rule state updated.")
-            elif path == "/routes/category":
-                category = app.set_category_route(form)
-                self._redirect(
-                    "/rules",
-                    notice=f"Default destination saved for {category.value} mail.",
-                )
             elif path == "/setup":
                 app.save_setup(form)
                 self._redirect("/setup", notice="Bridge credentials saved locally.")
@@ -657,7 +651,7 @@ class MailroomHandler(BaseHTTPRequestHandler):
             else:
                 self._html(app.not_found(), HTTPStatus.NOT_FOUND)
         except (UnicodeError, ValueError, RuntimeError, OSError, sqlite3.Error, re.error) as exc:
-            if path.startswith("/rules") or path == "/routes/category":
+            if path.startswith("/rules"):
                 target = "/rules"
             elif path == "/setup":
                 target = "/setup"

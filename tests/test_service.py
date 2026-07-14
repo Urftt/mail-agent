@@ -3,7 +3,12 @@ from __future__ import annotations
 import unittest
 
 from mail_agent.db import Database
-from mail_agent.models import Category, Classification, MailMessage
+from mail_agent.models import (
+    AttentionPolicy,
+    Classification,
+    CleanupAction,
+    MailMessage,
+)
 from mail_agent.policy import DecisionPolicy, PolicyConfig
 from mail_agent.service import MailTriageService
 
@@ -57,13 +62,18 @@ class RecordingNotifier:
             raise OSError("notify failed")
 
 
-def result(*, important: bool = False) -> Classification:
+def result(
+    *,
+    notify: bool = False,
+    cleanup: CleanupAction = CleanupAction.KEEP,
+) -> Classification:
     return Classification(
-        category=Category.IMPORTANT if important else Category.MARKETING,
+        destination="Inbox" if notify else "Promotions",
+        attention=AttentionPolicy.RADAR if notify else AttentionPolicy.QUIET,
+        cleanup=cleanup,
         confidence=0.9,
         rationale="Observable test signals.",
-        destination="Inbox" if important else "Marketing",
-        important=important,
+        notification_summary="A concise fact from this message.",
         source="test",
     )
 
@@ -104,7 +114,7 @@ class MailTriageServiceTests(unittest.TestCase):
             policy=DecisionPolicy(
                 PolicyConfig(
                     dry_run=False,
-                    allowed_destinations=frozenset({"Marketing"}),
+                    allowed_destinations=frozenset({"Promotions"}),
                 )
             ),
         )
@@ -112,7 +122,7 @@ class MailTriageServiceTests(unittest.TestCase):
         processed = service.process(mail(), mover=mover)
 
         self.assertEqual(processed.route_status, "executed")
-        self.assertEqual(mover.calls, [("42", "Marketing")])
+        self.assertEqual(mover.calls, [("42", "Promotions")])
 
     def test_execution_without_mover_is_audited_as_blocked(self) -> None:
         service = MailTriageService(
@@ -121,7 +131,7 @@ class MailTriageServiceTests(unittest.TestCase):
             policy=DecisionPolicy(
                 PolicyConfig(
                     dry_run=False,
-                    allowed_destinations=frozenset({"Marketing"}),
+                    allowed_destinations=frozenset({"Promotions"}),
                 )
             ),
         )
@@ -131,12 +141,12 @@ class MailTriageServiceTests(unittest.TestCase):
         self.assertEqual(processed.route_status, "blocked")
         self.assertEqual(self.database.list_decisions()[0]["status"], "blocked")
 
-    def test_important_notification_is_sent_and_audited(self) -> None:
+    def test_radar_notification_is_sent_with_the_consumable_summary(self) -> None:
         notifier = RecordingNotifier()
         service = MailTriageService(
             database=self.database,
-            classifier=StaticClassifier(result(important=True)),
-            policy=DecisionPolicy(PolicyConfig(important_threshold=0.8)),
+            classifier=StaticClassifier(result(notify=True)),
+            policy=DecisionPolicy(PolicyConfig(attention_threshold=0.8)),
             notifier=notifier,
         )
 
@@ -146,13 +156,15 @@ class MailTriageServiceTests(unittest.TestCase):
         self.assertEqual(len(notifier.calls), 1)
         self.assertNotIn("Please review this", notifier.calls[0][1])
         self.assertNotIn("Observable test signals", notifier.calls[0][1])
+        self.assertIn("A concise fact from this message.", notifier.calls[0][1])
+        self.assertIn("Filed in Inbox", notifier.calls[0][1])
         self.assertEqual(self.database.list_decisions()[0]["action"], "notify")
 
     def test_notification_failure_does_not_abort_processing(self) -> None:
         service = MailTriageService(
             database=self.database,
-            classifier=StaticClassifier(result(important=True)),
-            policy=DecisionPolicy(PolicyConfig(important_threshold=0.8)),
+            classifier=StaticClassifier(result(notify=True)),
+            policy=DecisionPolicy(PolicyConfig(attention_threshold=0.8)),
             notifier=RecordingNotifier(fail=True),
         )
 
@@ -160,6 +172,20 @@ class MailTriageServiceTests(unittest.TestCase):
 
         self.assertEqual(processed.notification_status, "failed")
         self.assertEqual(self.database.list_decisions()[0]["status"], "failed")
+
+    def test_cleanup_is_only_proposed_and_audited(self) -> None:
+        service = MailTriageService(
+            database=self.database,
+            classifier=StaticClassifier(result(cleanup=CleanupAction.UNSUBSCRIBE)),
+            policy=DecisionPolicy(PolicyConfig(dry_run=True)),
+        )
+
+        service.process(mail())
+        decisions = self.database.list_decisions()
+
+        proposal = next(item for item in decisions if item["action"] == "unsubscribe")
+        self.assertEqual(proposal["status"], "proposed")
+        self.assertIn("did not call", proposal["reason"])
 
 
 if __name__ == "__main__":

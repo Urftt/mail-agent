@@ -3,7 +3,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from mail_agent.models import Category, Classification, MailMessage
+from mail_agent.models import (
+    AttentionPolicy,
+    Classification,
+    CleanupAction,
+    MailMessage,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,7 +17,8 @@ class RoutingRule:
     field: str
     pattern: str
     destination: str
-    category: Category | None = None
+    attention: AttentionPolicy | None = None
+    cleanup: CleanupAction | None = None
     priority: int = 100
     rule_id: int | None = None
     enabled: bool = True
@@ -60,21 +66,12 @@ class RuleEngine:
     def apply(self, message: MailMessage, base: Classification) -> Classification:
         for rule in self.rules:
             if rule.matches(message):
-                category = rule.category or base.category
-                important = base.important
-                importance_confidence = base.importance_confidence
-                if category in {Category.MARKETING, Category.NEWSLETTER, Category.SPAM}:
-                    important = False
-                    importance_confidence = 0.99
-                elif category in {Category.IMPORTANT, Category.SUSPICIOUS}:
-                    important = True
-                    importance_confidence = 0.99
                 return replace(
                     base,
-                    category=category,
                     destination=rule.destination,
-                    important=important,
-                    importance_confidence=importance_confidence,
+                    attention=rule.attention or base.attention,
+                    cleanup=rule.cleanup or base.cleanup,
+                    attention_confidence=0.99,
                     confidence=max(base.confidence, 0.99),
                     rationale=f"Matched user routing rule '{rule.name}'.",
                     signals=(*base.signals, f"rule:{rule.name}"),
