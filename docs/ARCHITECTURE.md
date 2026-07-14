@@ -5,14 +5,15 @@
 Can a local model classify incoming Proton mail accurately enough—and explainably
 enough—that the owner trusts it to take progressively stronger triage actions?
 
-The POC optimizes for answering that question. It does not optimize for a polished
-UI or maximum autonomy on day one.
+The POC optimizes for answering that question through a small human-in-the-loop
+mailroom. It does not optimize for maximum autonomy on day one.
 
 ## Flow
 
 ```mermaid
 flowchart LR
-    B["Proton Mail Bridge\nlocal IMAP only"] --> I["Read-only bounded ingest\nBODY.PEEK partial"]
+    U["Loopback web UI\nreview + teach"] --> I["Read-only bounded ingest\nBODY.PEEK partial"]
+    B["Proton Mail Bridge\nlocal IMAP only"] --> I
     I --> T["Thread extraction"]
     T --> M["Gemma 4 + heuristic baseline"]
     M --> G["Importance guards + owner rules"]
@@ -21,6 +22,8 @@ flowchart LR
     P -. "allowlisted later" .-> X["Mailbox move"]
     P -. "important only" .-> N["ntfy / Telegram"]
     A --> F["Corrections and learned rules"]
+    A --> U
+    U --> F
     F --> G
 ```
 
@@ -49,6 +52,10 @@ flowchart LR
 10. **Disagreement needs owner resolution.** A model/baseline category disagreement
     can be observed in shadow mode but cannot execute, even if thresholds are lowered;
     a matching explicit owner rule may resolve it.
+11. **The POC UI is local and shadow-only.** The standard-library web server binds
+    only to loopback, validates Host headers and CSRF tokens, and applies a restrictive
+    browser security policy. Its scan action never requests mailbox mutation. An
+    authenticated deployment boundary is required before exposing it from Unraid.
 
 ## Promotion criteria
 

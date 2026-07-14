@@ -162,7 +162,7 @@ class CLITests(unittest.TestCase):
                     },
                     clear=True,
                 ),
-                patch("mail_agent.cli._bridge", return_value=fake_bridge),
+                patch("mail_agent.operations.build_bridge", return_value=fake_bridge),
                 redirect_stdout(stdout),
             ):
                 exit_code = main(
@@ -174,6 +174,24 @@ class CLITests(unittest.TestCase):
         self.assertEqual(fake_bridge.fetched_uids, ["2"])
         self.assertEqual(len(output), 1)
         self.assertEqual(output[0]["sender"], "new@example.test")
+
+    def test_ui_command_starts_loopback_application_without_opening_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = str(Path(directory) / "mail.sqlite3")
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch("mail_agent.web.run_web_ui", return_value=0) as run_web_ui,
+            ):
+                exit_code = main(
+                    ["--db", db_path, "ui", "--port", "9876", "--no-open"]
+                )
+
+        self.assertEqual(exit_code, 0)
+        run_web_ui.assert_called_once()
+        call = run_web_ui.call_args.kwargs
+        self.assertEqual(call["database_path"], db_path)
+        self.assertEqual(call["port"], 9876)
+        self.assertFalse(call["open_browser"])
 
 
 if __name__ == "__main__":

@@ -20,6 +20,9 @@ It cannot send mail: there is no SMTP configuration, dependency, client, or tool
 - Group replies into local conversation threads using `References`, `In-Reply-To`,
   or a normalized subject fallback.
 - Notify through ntfy or Telegram when configured.
+- Review classifications and evidence in a lightweight local web interface.
+- Accept decisions, correct them, and promote selected corrections into exact
+  sender, domain, or subject rules without using the terminal.
 
 ## Safety invariants
 
@@ -45,28 +48,70 @@ It cannot send mail: there is no SMTP configuration, dependency, client, or tool
 - Open Brain is not called. It is reserved for later, explicitly approved durable
   context—not preferences and not automatic email storage.
 
-## Run it
+## Start the local UI
 
 Requires Python 3.12+ and no third-party Python packages.
 
 ```bash
+python3 -m mail_agent ui
+```
+
+This opens Sol Mailroom at `http://127.0.0.1:8765`. It is a server-rendered,
+dependency-free UI for:
+
+- safely scanning a small batch of unseen messages;
+- reviewing category, proposed destination, rationale, confidence, and signals;
+- accepting or correcting a decision;
+- optionally teaching an exact sender, domain, or subject rule;
+- enabling and pausing owner rules;
+- inspecting the append-only decision ledger and related-message context; and
+- entering the generated Proton Bridge IMAP credentials.
+
+The UI binds to loopback only and validates Host headers and CSRF tokens. It is
+not ready to expose on a LAN or through an Unraid reverse proxy; remote deployment
+needs authentication first. Browser-triggered scans are always shadow-mode scans,
+even if mailbox routing has separately been enabled in `.env`.
+
+To explore the interface without connecting a mailbox, seed the synthetic demo:
+
+```bash
+python3 -m mail_agent --db data/demo.sqlite3 demo
+python3 -m mail_agent --db data/demo.sqlite3 ui
+```
+
+In Proton Mail Bridge, open the account's **Mailbox details** and enter the
+generated IMAP username and password on the UI's **Connection** screen. Do not use
+the Proton account password. `.env` is written with mode `0600`, and the UI never
+renders the saved password again.
+
+The review actions are intentionally precise:
+
+- **Looks right** records owner acceptance; it does not mutate the mailbox.
+- **Correct / teach** records the corrected classification and destination. A
+  lesson can apply only to that message or become a deterministic future-mail rule.
+- Original classifications and subsequent owner reviews remain in the audit trail.
+
+## Optional terminal workflow
+
+The same operations remain available as CLI commands for diagnostics, evaluation,
+and eventual unattended operation:
+
+```bash
 python3 -m mail_agent configure
 python3 -m mail_agent doctor
-python3 -m mail_agent demo
 python3 -m mail_agent demo --classifier ollama
 python3 -m mail_agent evaluate --classifier heuristic
 python3 -m mail_agent evaluate --classifier ollama
 ```
 
-In Proton Mail Bridge, open the account's **Mailbox details** and give `configure`
-the generated IMAP username and password. Do not use the Proton account password.
-The password prompt is hidden, the value does not enter shell history, and `.env`
-is written with mode `0600`. If you edit the file manually, preserve that mode:
+The terminal password prompt is hidden, so the secret does not enter shell history.
+If you edit `.env` manually, preserve its private permissions:
 
 ```bash
 chmod 600 .env
 ```
-Then list folders and run the read-only scan:
+
+Then list folders and run a read-only scan:
 
 ```bash
 python3 -m mail_agent mailboxes
@@ -82,7 +127,8 @@ from sending duplicate notifications or racing mailbox actions.
 
 ## Teach routing
 
-Record a correction without making a broad rule:
+The UI is the primary teaching workflow. The equivalent terminal command records a
+correction without making a broad rule:
 
 ```bash
 python3 -m mail_agent feedback 12 \
@@ -139,9 +185,9 @@ rationale stays in the local audit database.
 
 - Automatic unsubscribe and permanent deletion.
 - Attachment analysis.
-- A dashboard and approval queue.
 - Automatic creation of Open Brain memories.
-- Continuous IMAP IDLE operation and Unraid deployment.
+- Continuous IMAP IDLE operation.
+- Authenticated remote access and Unraid deployment.
 
 Those should follow evidence from shadow-mode accuracy, not precede it.
 

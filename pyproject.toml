@@ -15,3 +15,6 @@ mail-agent = "mail_agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mail_agent*"]
+
+[tool.setuptools.package-data]
+mail_agent = ["static/*.css", "static/*.js"]
