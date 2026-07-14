@@ -1,9 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 from html import escape
+from pathlib import Path
 from urllib.parse import urlencode
 
 from mail_agent.models import CATEGORY_DESTINATIONS, Category
+
+
+_STATIC_DIRECTORY = Path(__file__).with_name("static")
+
+
+def _asset_url(filename: str) -> str:
+    digest = hashlib.sha256(
+        (_STATIC_DIRECTORY / filename).read_bytes()
+    ).hexdigest()[:12]
+    return f"/static/{filename}?v={digest}"
+
+
+_APP_CSS_URL = _asset_url("app.css")
+_APP_JS_URL = _asset_url("app.js")
 
 
 def _h(value: object) -> str:
@@ -119,8 +135,8 @@ def layout(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>{_h(title)} · Sol Mailroom</title>
-  <link rel="stylesheet" href="/static/app.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="{_APP_CSS_URL}">
+  <script src="{_APP_JS_URL}" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>

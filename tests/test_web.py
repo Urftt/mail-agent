@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -68,6 +69,18 @@ def seed(path: str) -> int:
 
 
 class WebApplicationTests(unittest.TestCase):
+    def test_review_assets_are_content_fingerprinted(self) -> None:
+        app = WebApplication(settings=settings(), database_path=":memory:")
+        static_directory = Path(__file__).parents[1] / "mail_agent" / "static"
+
+        html = app.review()
+
+        for filename in ("app.css", "app.js"):
+            digest = hashlib.sha256(
+                (static_directory / filename).read_bytes()
+            ).hexdigest()[:12]
+            self.assertIn(f'/static/{filename}?v={digest}', html)
+
     def test_review_html_escapes_untrusted_email_content(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "mail.sqlite3")
@@ -288,6 +301,7 @@ class WebApplicationTests(unittest.TestCase):
                     server.handle_request(),
                     server.handle_request(),
                     server.handle_request(),
+                    server.handle_request(),
                 ),
                 daemon=True,
             )
@@ -308,6 +322,15 @@ class WebApplicationTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertIn("Review mail.", body)
                 self.assertIn("Content-Security-Policy", response.headers)
+                connection.close()
+
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                connection.request("GET", "/static/app.css?v=test-fingerprint")
+                response = connection.getresponse()
+                body = response.read().decode("utf-8")
+                self.assertEqual(response.status, 200)
+                self.assertIn("immutable", response.headers["Cache-Control"])
+                self.assertIn(".mail-card", body)
                 connection.close()
 
                 payload = urlencode(
